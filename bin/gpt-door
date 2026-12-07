@@ -1,0 +1,564 @@
+#!/usr/bin/env python3
+"""gpt-door: hand work to GPT / Codex (ChatGPT.app) workers on this Mac and get results back.
+
+Symmetric companion to `~/fleet/bin/door` (which hands work to Claude).
+Every worker runs via ChatGPT.app's bundled Codex CLI (`gpt-5.6-sol` by default) with
+session persistence enabled, so every worker thread also appears directly inside
+the operator's `ChatGPT.app` desktop sidebar and can be resumed with `gpt-door resume`.
+
+Usage:
+    gpt-door ask [--from agy] [--where DIR] [--model gpt-5.6-sol|gpt-6-astra]
+                 [--effort low|medium|high] [--sandbox read-only|workspace-write]
+                 [--add-dir DIR ...] [--task TODOIST_ID] [--wait SEC] TEXT|-
+    gpt-door send --thread <SESSION_UUID> [--model gpt-5.6-sol] TEXT|-
+    gpt-door status [--json] [--all]
+    gpt-door wait ID [--timeout SEC]
+    gpt-door cancel ID
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import datetime as dt
+import fcntl
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import uuid
+
+BIN_DIR = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.environ.get("GPT_DOOR_ROOT") or os.path.dirname(BIN_DIR)
+sys.path.insert(0, BIN_DIR)
+try:
+    from claude_state import SECRET
+except Exception:
+    SECRET = re.compile(r"(sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,}|ghp_[A-Za-z0-9]{30,})")
+
+REQ_DIR = os.path.join(ROOT, "gpt-requests")
+STATE_DIR = os.path.join(ROOT, "gpt-state")
+RES_DIR = os.path.join(ROOT, "gpt-results")
+LOG_DIR = os.path.join(ROOT, "gpt-logs")
+LOCK_FILE = os.path.join(ROOT, ".gpt-door.lock")
+
+BUNDLED_CODEX = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
+DEFAULT_MODEL = "gpt-6.2-astra"
+MAX_CONCURRENT = 6
+SESSION_RE = re.compile(r"session id:\s*([0-9a-fA-F-]{20,})")
+
+
+def ensure_dirs() -> None:
+    for d in (REQ_DIR, STATE_DIR, RES_DIR, LOG_DIR):
+        os.makedirs(d, exist_ok=True)
+
+
+def codex_bin() -> str:
+    override = os.environ.get("GPT_DOOR_CODEX_BIN")
+    if override:
+        return override
+    if os.path.isfile(BUNDLED_CODEX) and os.access(BUNDLED_CODEX, os.X_OK):
+        return BUNDLED_CODEX
+    found = shutil.which("codex")
+    if found:
+        return found
+    raise RuntimeError("Codex CLI not found in /Applications/ChatGPT.app or PATH")
+
+
+def todoist_board_bin() -> str:
+    return os.environ.get("GPT_DOOR_TODOIST_BOARD") or os.path.join(BIN_DIR, "todoist-board")
+
+
+def load_board_cfg(board_name: str | None = None) -> dict | None:
+    cfg_path = os.environ.get("GPT_DOOR_CONFIG") or os.path.join(os.path.dirname(BIN_DIR), "config.json")
+    try:
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            c = json.load(f)
+        name = board_name or c.get("board") or "real"
+        return (c.get("boards") or {}).get(name)
+    except Exception:
+        return None
+
+
+def local_due(offset_sec: int) -> str:
+    return dt.datetime.fromtimestamp(time.time() + offset_sec).strftime("%b %d %Y at %H:%M")
+
+
+def run_todoist_board(args: list[str]) -> tuple[bool, str]:
+    tb = todoist_board_bin()
+    if not os.path.exists(tb):
+        return False, f"todoist-board not found at {tb}"
+    try:
+        p = subprocess.run([sys.executable, tb] + args, capture_output=True, text=True, timeout=200)
+        out = redact((p.stdout or "") + (("\n" + p.stderr) if p.stderr else "")).strip()
+        return p.returncode == 0, out
+    except Exception as e:
+        return False, redact(str(e))
+
+
+def board_pickup_task(st: dict) -> tuple[bool, str]:
+    task_id = st.get("task")
+    if not task_id:
+        return True, ""
+    now_hm = dt.datetime.now().strftime("%H:%M")
+    due = local_due(3600)
+    note = (
+        f"GPT/Codex worker started {now_hm} (request {st['id']}, "
+        f"model {st.get('model') or DEFAULT_MODEL}, from {st.get('from') or 'agy'})."
+    )
+    return run_todoist_board([
+        "claim", str(task_id), "--by", "dot", "--due", due, "--comment", note,
+    ])
+
+
+def board_finish_task(st: dict, rc: int, body: str) -> tuple[bool, str]:
+    task_id = st.get("task")
+    if not task_id:
+        return True, ""
+    b = load_board_cfg(st.get("board"))
+    now_hm = dt.datetime.now().strftime("%H:%M")
+    due = local_due(24 * 3600)
+    if rc == 0:
+        head = f"RESULT · gpt-door request {st['id']} · {now_hm}"
+        section = b["review"] if b else None
+        label = ""
+    else:
+        head = f"BLOCKED · gpt-door request {st['id']} · {now_hm} (exit {rc})"
+        section = b["blocked"] if b else None
+        label = "blocked"
+    summary = redact(body[:6000]).strip() if body else (st.get("result_preview") or "(no output body)")
+    comment = f"{head}\n\n{summary}"
+    args = ["update", str(task_id), "--label", label, "--due", due, "--comment", comment]
+    if section:
+        args.extend(["--section", section])
+    ok, out = run_todoist_board(args)
+    if not ok and section:
+        # Fallback if task lives on a different Todoist project whose sections differ from Operator + Coordinator.
+        fallback_args = ["update", str(task_id), "--label", label, "--due", due, "--comment", comment]
+        ok, out = run_todoist_board(fallback_args)
+    return ok, out
+
+
+def utc_now() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def redact(text: str) -> str:
+    return SECRET.sub("[REDACTED]", text or "")
+
+
+@contextlib.contextmanager
+def locked():
+    ensure_dirs()
+    with open(LOCK_FILE, "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def spath(rid: str) -> str:
+    return os.path.join(STATE_DIR, f"{rid}.json")
+
+
+def load_state(rid: str) -> dict:
+    with open(spath(rid), "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_state(st: dict) -> None:
+    ensure_dirs()
+    tmp = spath(st["id"]) + f".tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(st, f, indent=2)
+    os.replace(tmp, spath(st["id"]))
+
+
+def all_states() -> list[dict]:
+    ensure_dirs()
+    out = []
+    for name in sorted(os.listdir(STATE_DIR)):
+        if name.endswith(".json"):
+            with contextlib.suppress(Exception):
+                out.append(load_state(name[:-5]))
+    return out
+
+
+def pid_alive(pid: int | None) -> bool:
+    if not pid:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def reconcile_states() -> list[dict]:
+    states = all_states()
+    for st in states:
+        if st.get("state") == "working" and not pid_alive(st.get("runner_pid")):
+            res_file = os.path.join(RES_DIR, f"{st['id']}.md")
+            if os.path.isfile(res_file) and os.path.getsize(res_file) > 0:
+                st["state"] = "done"
+            else:
+                st["state"] = "failed"
+            st["finished_at"] = utc_now()
+            save_state(st)
+    return states
+
+
+def spawn_pump_if_needed() -> None:
+    with locked():
+        states = reconcile_states()
+        working = [s for s in states if s.get("state") == "working"]
+        queued = [s for s in states if s.get("state") == "queued"]
+        slots = max(0, MAX_CONCURRENT - len(working))
+        to_start = queued[:slots]
+        for st in to_start:
+            st["state"] = "starting"
+            save_state(st)
+
+    for st in to_start:
+        proc = subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "_run", st["id"]],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        with locked():
+            cur = load_state(st["id"])
+            cur["runner_pid"] = proc.pid
+            cur["state"] = "working"
+            cur["started_at"] = utc_now()
+            save_state(cur)
+
+
+def cmd_run_worker(rid: str) -> int:
+    st = load_state(rid)
+    prompt_path = os.path.join(REQ_DIR, f"{rid}.txt")
+    log_path = os.path.join(LOG_DIR, f"{rid}.log")
+    res_path = os.path.join(RES_DIR, f"{rid}.md")
+    with open(prompt_path, "r", encoding="utf-8") as f:
+        prompt_text = f.read()
+
+    mode = st.get("mode", "exec")
+    bin_path = codex_bin()
+    cwd = st.get("where") or os.path.expanduser(os.environ.get("FLEET_WORKSPACE", "~/dev"))
+    model = st.get("model") or DEFAULT_MODEL
+    effort = st.get("effort") or "xhigh"
+    sandbox = st.get("sandbox") or "workspace-write"
+    add_dirs = st.get("add_dirs") or []
+
+    cmd = [bin_path, "exec"]
+    if mode == "resume" and st.get("thread"):
+        cmd.extend(["resume", st["thread"]])
+    cmd.extend([
+        "-m", model,
+        "-c", f'model_reasoning_effort="{effort}"',
+        "--skip-git-repo-check",
+        "-s", sandbox,
+        "-C", cwd,
+        "-o", res_path,
+    ])
+    if mode != "resume":
+        for d in add_dirs:
+            if os.path.exists(d):
+                cmd.extend(["--add-dir", d])
+    cmd.append("-")
+
+    env = {
+        "HOME": os.path.expanduser("~"),
+        "USER": os.environ.get("USER", "operator"),
+        "LANG": "en_US.UTF-8",
+        "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+    }
+
+    pickup_result: dict[str, object] = {}
+    pickup_thread: threading.Thread | None = None
+    if st.get("task"):
+        def _pickup():
+            ok, out = board_pickup_task(st)
+            pickup_result["ok"] = ok
+            pickup_result["out"] = out
+        pickup_thread = threading.Thread(target=_pickup, daemon=True)
+        pickup_thread.start()
+
+    session_id = st.get("codex_session_id") or ""
+    rc = 1
+    with open(log_path, "w", encoding="utf-8") as lf:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            cwd=cwd if os.path.isdir(cwd) else os.path.expanduser("~"),
+            env=env,
+        )
+        with locked():
+            cur = load_state(rid)
+            cur["codex_pid"] = proc.pid
+            save_state(cur)
+
+        assert proc.stdin is not None
+        proc.stdin.write(prompt_text)
+        proc.stdin.close()
+
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            clean = redact(line)
+            lf.write(clean)
+            lf.flush()
+            if not session_id:
+                m = SESSION_RE.search(clean)
+                if m:
+                    session_id = m.group(1)
+                    with locked():
+                        cur = load_state(rid)
+                        cur["codex_session_id"] = session_id
+                        save_state(cur)
+        rc = proc.wait()
+
+    body = ""
+    if os.path.isfile(res_path):
+        with open(res_path, "r", encoding="utf-8", errors="replace") as rf:
+            body = redact(rf.read())
+        with open(res_path, "w", encoding="utf-8") as wf:
+            wf.write(body)
+        preview = " ".join(body.strip().splitlines()[:3])[:220]
+    else:
+        preview = ""
+
+    board_pickup_ok = None
+    board_finish_ok = None
+    if st.get("task"):
+        if pickup_thread is not None:
+            pickup_thread.join(timeout=180)
+        board_pickup_ok = bool(pickup_result.get("ok"))
+        finish_ok, finish_out = board_finish_task(st, rc, body)
+        board_finish_ok = bool(finish_ok)
+        if not board_pickup_ok or not board_finish_ok:
+            with open(log_path, "a", encoding="utf-8") as lf:
+                if not board_pickup_ok:
+                    lf.write(f"\n[todoist-board pickup failed] {pickup_result.get('out', '')}\n")
+                if not board_finish_ok:
+                    lf.write(f"\n[todoist-board finish failed] {finish_out}\n")
+
+    with locked():
+        cur = load_state(rid)
+        cur["exit_code"] = rc
+        cur["finished_at"] = utc_now()
+        cur["codex_session_id"] = session_id or cur.get("codex_session_id", "")
+        cur["result_preview"] = preview
+        cur["state"] = "done" if (rc == 0 and preview) else ("done" if rc == 0 else "failed")
+        if st.get("task"):
+            cur["board_pickup_ok"] = board_pickup_ok
+            cur["board_finish_ok"] = board_finish_ok
+        save_state(cur)
+
+    spawn_pump_if_needed()
+    return 0 if rc == 0 else 1
+
+
+def read_text_arg(raw: str) -> str:
+    if raw == "-":
+        return sys.stdin.read()
+    return raw
+
+
+def cmd_ask(args: argparse.Namespace) -> int:
+    ensure_dirs()
+    text = read_text_arg(args.text).strip()
+    if not text:
+        print("error: empty request text", file=sys.stderr)
+        return 2
+    rid = dt.datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
+    with open(os.path.join(REQ_DIR, f"{rid}.txt"), "w", encoding="utf-8") as f:
+        f.write(text + "\n")
+    st = {
+        "id": rid,
+        "mode": "exec",
+        "from": args.sender,
+        "where": os.path.abspath(args.where) if args.where else "~/dev",
+        "model": args.model,
+        "effort": args.effort,
+        "sandbox": args.sandbox,
+        "add_dirs": args.add_dir or [],
+        "state": "queued",
+        "asked_at": utc_now(),
+        "request_preview": " ".join(text.splitlines())[:180],
+        "codex_session_id": "",
+        "result_preview": "",
+    }
+    if getattr(args, "task", None):
+        st["task"] = args.task
+    if getattr(args, "board", None):
+        st["board"] = args.board
+    with locked():
+        save_state(st)
+    spawn_pump_if_needed()
+    if args.wait and args.wait > 0:
+        return cmd_wait_inner(rid, args.wait)
+    cur = load_state(rid)
+    out = {"id": rid, "state": cur["state"], "model": args.model, "where": st["where"]}
+    if cur.get("task"):
+        out["task"] = cur["task"]
+    print(json.dumps(out))
+    return 0
+
+
+def cmd_send(args: argparse.Namespace) -> int:
+    ensure_dirs()
+    text = read_text_arg(args.text).strip()
+    if not text:
+        print("error: empty message text", file=sys.stderr)
+        return 2
+    rid = dt.datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
+    with open(os.path.join(REQ_DIR, f"{rid}.txt"), "w", encoding="utf-8") as f:
+        f.write(text + "\n")
+    st = {
+        "id": rid,
+        "mode": "resume",
+        "thread": args.thread,
+        "from": args.sender,
+        "where": os.path.abspath(args.where) if args.where else "~/dev",
+        "model": args.model,
+        "effort": args.effort,
+        "sandbox": args.sandbox,
+        "state": "queued",
+        "asked_at": utc_now(),
+        "request_preview": " ".join(text.splitlines())[:180],
+        "codex_session_id": args.thread,
+        "result_preview": "",
+    }
+    with locked():
+        save_state(st)
+    spawn_pump_if_needed()
+    if args.wait and args.wait > 0:
+        return cmd_wait_inner(rid, args.wait)
+    print(json.dumps({"id": rid, "thread": args.thread, "state": load_state(rid)["state"]}))
+    return 0
+
+
+def cmd_wait_inner(rid: str, timeout_sec: int) -> int:
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline:
+        spawn_pump_if_needed()
+        st = load_state(rid)
+        if st["state"] in ("done", "failed", "cancelled"):
+            res_path = os.path.join(RES_DIR, f"{rid}.md")
+            body = open(res_path, encoding="utf-8").read() if os.path.isfile(res_path) else ""
+            print(json.dumps({
+                "id": rid,
+                "state": st["state"],
+                "codex_session_id": st.get("codex_session_id", ""),
+                "exit_code": st.get("exit_code"),
+                "result": body,
+            }, indent=2))
+            return 0 if st["state"] == "done" else 3
+        time.sleep(2.0)
+    st = load_state(rid)
+    print(json.dumps({"id": rid, "state": st["state"], "codex_session_id": st.get("codex_session_id", "")}))
+    return 124
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    spawn_pump_if_needed()
+    states = reconcile_states()
+    if not args.all:
+        states = states[-20:]
+    if args.json:
+        print(json.dumps(states, indent=2))
+        return 0
+    if not states:
+        print("No gpt-door requests recorded yet.")
+        return 0
+    for s in states:
+        sid = (s.get("codex_session_id") or "-")[:18]
+        print(f"{s['id']}  {s['state']:<9}  {s.get('model',''):<12}  thread={sid:<18}  {s.get('request_preview','')[:72]}")
+        if s.get("result_preview"):
+            print(f"    -> {s['result_preview'][:110]}")
+    return 0
+
+
+def cmd_cancel(args: argparse.Namespace) -> int:
+    with locked():
+        st = load_state(args.id)
+        for k in ("codex_pid", "runner_pid"):
+            p = st.get(k)
+            if pid_alive(p):
+                with contextlib.suppress(Exception):
+                    os.kill(p, signal.SIGTERM)
+        st["state"] = "cancelled"
+        st["finished_at"] = utc_now()
+        save_state(st)
+    spawn_pump_if_needed()
+    print(json.dumps({"id": args.id, "state": "cancelled"}))
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="gpt-door", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_ask = sub.add_parser("ask", help="Launch a new GPT/Codex worker thread (also appears in ChatGPT.app)")
+    p_ask.add_argument("--from", dest="sender", default="agy")
+    p_ask.add_argument("--where", default=os.path.expanduser(os.environ.get("FLEET_WORKSPACE", "~/dev")))
+    p_ask.add_argument("--model", default=DEFAULT_MODEL)
+    p_ask.add_argument("--effort", default="xhigh", choices=["low", "medium", "high", "xhigh", "ultra"])
+    p_ask.add_argument("--sandbox", default="workspace-write", choices=["read-only", "workspace-write"])
+    p_ask.add_argument("--add-dir", action="append")
+    p_ask.add_argument("--task", help="Existing Todoist task ID to claim on start and update on finish")
+    p_ask.add_argument("--board", help="Board key from config.json (default: active board)")
+    p_ask.add_argument("--wait", type=int, default=0)
+    p_ask.add_argument("text")
+
+    p_send = sub.add_parser("send", help="Send a follow-up prompt into an existing ChatGPT.app/Codex session UUID")
+    p_send.add_argument("--thread", required=True, help="Codex/ChatGPT.app session UUID")
+    p_send.add_argument("--from", dest="sender", default="agy")
+    p_send.add_argument("--where", default=os.path.expanduser(os.environ.get("FLEET_WORKSPACE", "~/dev")))
+    p_send.add_argument("--model", default=DEFAULT_MODEL)
+    p_send.add_argument("--effort", default="xhigh", choices=["low", "medium", "high", "xhigh", "ultra"])
+    p_send.add_argument("--sandbox", default="workspace-write", choices=["read-only", "workspace-write"])
+    p_send.add_argument("--wait", type=int, default=0)
+    p_send.add_argument("text")
+
+    p_st = sub.add_parser("status", help="Show queued, running, and completed GPT/Codex door workers")
+    p_st.add_argument("--json", action="store_true")
+    p_st.add_argument("--all", action="store_true")
+
+    p_wait = sub.add_parser("wait", help="Wait for a GPT/Codex worker to finish")
+    p_wait.add_argument("id")
+    p_wait.add_argument("--timeout", type=int, default=600)
+
+    p_can = sub.add_parser("cancel", help="Cancel a queued or running worker")
+    p_can.add_argument("id")
+
+    p_run = sub.add_parser("_run")
+    p_run.add_argument("id")
+
+    a = ap.parse_args()
+    if a.cmd == "ask":
+        return cmd_ask(a)
+    if a.cmd == "send":
+        return cmd_send(a)
+    if a.cmd == "status":
+        return cmd_status(a)
+    if a.cmd == "wait":
+        return cmd_wait_inner(a.id, a.timeout)
+    if a.cmd == "cancel":
+        return cmd_cancel(a)
+    if a.cmd == "_run":
+        return cmd_run_worker(a.id)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

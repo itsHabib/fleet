@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+"""agy-status: what every Antigravity (Gemini) session on this Mac is doing.
+
+Works from Claude, Codex, or Antigravity terminals (reads local SQLite + transcripts).
+
+    agy-status                 sessions active in the last 24 h (plus all pinned tabs)
+    agy-status --hours 72
+    agy-status --json
+    agy-status <words|id>      one session in detail
+"""
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import sqlite3
+import sys
+
+AGY_DIR = os.path.expanduser("~/.gemini/antigravity")
+DB_PATH = os.path.join(AGY_DIR, "conversation_summaries.db")
+ANNOT_DIR = os.path.join(AGY_DIR, "annotations")
+BRAIN_DIR = os.path.join(AGY_DIR, "brain")
+
+
+def _parse_time(raw: str):
+    if not raw or raw.startswith("0001-"):
+        return None
+    s = raw.strip().replace("Z", "+00:00")
+    try:
+        t = dt.datetime.fromisoformat(s)
+        return None if t.year < 2000 else t
+    except ValueError:
+        return None
+
+
+def _ago(ts, now):
+    if not ts:
+        return "-"
+    sec = max(0, int((now - ts).total_seconds()))
+    if sec < 60:
+        return f"{sec}s ago"
+    if sec < 3600:
+        return f"{sec // 60}m ago"
+    if sec < 86400:
+        return f"{sec // 3600}h ago"
+    return f"{sec // 86400}d ago"
+
+
+def _read_pbtxt(cid: str):
+    p = os.path.join(ANNOT_DIR, f"{cid}.pbtxt")
+    info = {"title": "", "pinned": False, "archived": False, "starred": False}
+    if not os.path.exists(p):
+        return info
+    try:
+        txt = open(p, "r", encoding="utf-8", errors="replace").read()
+    except OSError:
+        return info
+    m = re.search(r'title:\s*"((?:[^"\\]|\\.)*)"', txt)
+    if m:
+        raw_val = m.group(1)
+        try:
+            info["title"] = raw_val.encode("latin-1").decode("unicode_escape").encode("latin-1").decode("utf-8")
+        except UnicodeError:
+            info["title"] = raw_val
+    if re.search(r'\bpinned:\s*true\b', txt):
+        info["pinned"] = True
+    if re.search(r'\barchived:\s*true\b', txt):
+        info["archived"] = True
+    if re.search(r'\bstarred:\s*true\b', txt):
+        info["starred"] = True
+    return info
+
+
+def _read_tail_turns(cid: str, max_turns: int = 3):
+    tpath = os.path.join(BRAIN_DIR, cid, ".system_generated", "logs", "transcript.jsonl")
+    if not os.path.exists(tpath):
+        return {"last_user": "", "last_agent": "", "recent_turns": []}
+    try:
+        with open(tpath, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - 65536))
+            chunk = f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return {"last_user": "", "last_agent": "", "recent_turns": []}
+
+    lines = [ln for ln in chunk.splitlines() if ln.strip()]
+    if size > 65536 and lines:
+        lines = lines[1:]
+
+    turns = []
+    last_user = ""
+    last_agent = ""
+    for ln in lines:
+        try:
+            obj = json.loads(ln)
+        except json.JSONDecodeError:
+            continue
+        t = obj.get("type", "")
+        c = (obj.get("content") or "").strip()
+        if t == "USER_INPUT" and c:
+            c = re.sub(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", "", c, flags=re.S)
+            c = re.sub(r"</?USER_REQUEST>", "", c).strip()
+            last_user = " ".join(c.split())
+            turns.append({"role": "user", "text": last_user[:300]})
+        elif t == "PLANNER_RESPONSE" and c:
+            last_agent = " ".join(c.split())
+            turns.append({"role": "agent", "text": last_agent[:300]})
+    return {
+        "last_user": last_user[:240],
+        "last_agent": last_agent[:240],
+        "recent_turns": turns[-max_turns * 2 :],
+    }
+
+
+def load_sessions(hours: int = 24, include_all_for_search: bool = False):
+    now = dt.datetime.now(dt.timezone.utc)
+    cutoff = now - dt.timedelta(hours=hours)
+    rows_by_id = {}
+
+    if os.path.exists(DB_PATH):
+        con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+        con.row_factory = sqlite3.Row
+        cur = con.execute(
+            "SELECT conversation_id, title, preview, step_count, last_modified_time, "
+            "status, not_fully_idle, parent_conversation_id, workspace_uris "
+            "FROM conversation_summaries ORDER BY last_modified_time DESC"
+        )
+        for r in cur.fetchall():
+            rows_by_id[r["conversation_id"]] = dict(r)
+        con.close()
+
+    # Include newly created pinned/empty conversations present in annotations/
+    if os.path.isdir(ANNOT_DIR):
+        for fn in os.listdir(ANNOT_DIR):
+            if fn.endswith(".pbtxt"):
+                cid = fn[:-6]
+                if cid not in rows_by_id:
+                    st = os.stat(os.path.join(ANNOT_DIR, fn))
+                    mtime = dt.datetime.fromtimestamp(st.st_mtime, tz=dt.timezone.utc).isoformat()
+                    rows_by_id[cid] = {
+                        "conversation_id": cid,
+                        "title": "",
+                        "preview": "",
+                        "step_count": 0,
+                        "last_modified_time": mtime,
+                        "status": "IDLE",
+                        "not_fully_idle": 0,
+                        "parent_conversation_id": "",
+                        "workspace_uris": "",
+                    }
+
+    sessions = []
+    archived_count = 0
+    older_count = 0
+    subagent_count = 0
+
+    for cid, r in rows_by_id.items():
+        if r.get("parent_conversation_id") and not include_all_for_search:
+            subagent_count += 1
+            continue
+        ann = _read_pbtxt(cid)
+        if ann["archived"] and not include_all_for_search:
+            archived_count += 1
+            continue
+        ts = _parse_time(r.get("last_modified_time", ""))
+        if not include_all_for_search and not ann["pinned"] and ts and ts < cutoff:
+            older_count += 1
+            continue
+
+        tail = _read_tail_turns(cid)
+        raw_status = r.get("status") or ""
+        running = bool(r.get("not_fully_idle")) or "RUNNING" in raw_status
+        state = "working" if running else ("pinned_idle" if ann["pinned"] else "idle")
+        title = ann["title"] or r.get("title") or "(untitled)"
+        summary = tail["last_agent"] or tail["last_user"] or r.get("preview") or ""
+
+        sessions.append({
+            "id": cid,
+            "title": title,
+            "pinned": ann["pinned"],
+            "archived": ann["archived"],
+            "state": state,
+            "step_count": r.get("step_count", 0),
+            "last_modified": ts.isoformat() if ts else "",
+            "last_activity_ago": _ago(ts, now),
+            "summary": summary,
+            "last_user": tail["last_user"],
+            "last_agent": tail["last_agent"],
+            "recent_turns": tail["recent_turns"],
+        })
+
+    sessions.sort(key=lambda x: (not x["pinned"], x["last_modified"] == "", x["last_modified"]), reverse=False)
+    # Sort pinned first (alphabetical or most recent), then non-pinned by most recent
+    pinned = sorted([s for s in sessions if s["pinned"]], key=lambda x: x["last_modified"], reverse=True)
+    unpinned = sorted([s for s in sessions if not s["pinned"]], key=lambda x: x["last_modified"], reverse=True)
+    ordered = pinned + unpinned
+
+    counts = {}
+    for s in ordered:
+        counts[s["state"]] = counts.get(s["state"], 0) + 1
+
+    return {
+        "as_of": dt.datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "hours": hours,
+        "counts": counts,
+        "sessions": ordered,
+        "not_shown": {"archived": archived_count, "inactive": older_count, "subagents": subagent_count},
+    }
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="agy-status", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("query", nargs="*", help="session id or title words for one session in detail")
+    ap.add_argument("--hours", type=int, default=24)
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+
+    if a.query:
+        q = " ".join(a.query).lower()
+        snap = load_sessions(hours=24 * 365, include_all_for_search=True)
+        for s in snap["sessions"]:
+            if q == s["id"].lower() or q in s["id"].lower() or q in s["title"].lower():
+                print(json.dumps(s, indent=2, ensure_ascii=False))
+                return
+        print(json.dumps({"found": False, "query": q}, indent=2))
+        return
+
+    snap = load_sessions(hours=a.hours)
+    if a.json:
+        print(json.dumps(snap, indent=2, ensure_ascii=False))
+        return
+
+    cnt_str = ", ".join(f"{n} {k.replace('_', ' ')}" for k, n in snap["counts"].items() if n) or "0 active"
+    print(f"Antigravity (Gemini) on this Mac, {snap['as_of']} (last {a.hours} h): {cnt_str}")
+    for s in snap["sessions"]:
+        pin_mark = "★ " if s["pinned"] else "  "
+        print(f"  {s['state']:<13} {pin_mark}{s['title'][:30]:<30} {s['last_activity_ago']:<10} {s['summary'][:88]}")
+    hidden = {k: n for k, n in snap["not_shown"].items() if n}
+    if hidden:
+        print("Not shown: " + ", ".join(f"{n} {k}" for k, n in hidden.items()))
+
+
+if __name__ == "__main__":
+    main()

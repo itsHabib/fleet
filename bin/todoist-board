@@ -1,0 +1,653 @@
+#!/usr/bin/env python3
+"""todoist-board: shared cross-provider Todoist queue & board CLI (AGY, Claude, dot/GPT).
+
+Uses the same sanctioned headless clerk mechanism as `bin/door`:
+    claude -p --model <clerk_model> --no-session-persistence --allowedTools mcp__claude_ai_Todoist__*
+All outbound text and tool output is scrubbed through `SECRET` before leaving or printing.
+
+Subcommands:
+    todoist-board projects [--json] [--dry-run]
+    todoist-board pull [--project ID] [--section ID] [--all] [--json] [--dry-run]
+    todoist-board add-goal --title ... --done-when ... --owner ... --now ... --due ...
+                           [--approved ...] [--try-it ...] [--project ID] [--section ID]
+                           [--label LABEL] [--json] [--dry-run]
+    todoist-board add-build --title ... --where ... --due ... [--parent ID]
+                            [--project ID] [--section ID] [--pr ...] [--head ...]
+                            [--spec ...] [--label LABEL] [--json] [--dry-run]
+    todoist-board claim TASK_ID --by <claude|gpt|dot|agy> [--section ID] [--due STR]
+                        [--comment TEXT] [--json] [--dry-run]
+    todoist-board update TASK_ID [--section ID] [--label LABEL] [--now TEXT] [--try-it TEXT]
+                         [--due STR] [--comment TEXT] [--description TEXT] [--json] [--dry-run]
+    todoist-board complete TASK_ID [--comment TEXT] [--json] [--dry-run]
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+BIN_DIR = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(BIN_DIR)
+sys.path.insert(0, BIN_DIR)
+try:
+    from claude_state import SECRET  # noqa: E402
+except Exception:
+    SECRET = re.compile(
+        r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)"
+        r"|\b[A-Z][A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?)[A-Z0-9_]*\s*[=:]\s*['\"]?[^\s'\"]{8,}"
+        r"|sk-[A-Za-z0-9_\-]{16,}|(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{12,}|re_[A-Za-z0-9_]{20,}"
+        r"|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abprs]-[A-Za-z0-9\-]{10,}|AIza[0-9A-Za-z_\-]{30,}"
+        r"|AKIA[0-9A-Z]{16}|[Bb]earer\s+[A-Za-z0-9._\-]{16,}|eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}",
+        re.S,
+    )
+
+HOME = os.path.expanduser("~")
+ENV = {
+    "HOME": HOME,
+    "USER": os.environ.get("USER", "operator"),
+    "LANG": "en_US.UTF-8",
+    "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+}
+TODOIST_PREFIX = "mcp__claude_ai_Todoist__"
+STATE_LABELS = ("dot_working", "claude_working", "needs_human", "blocked", "ready_to_test")
+WORKING_LABELS = {"dot_working", "claude_working"}
+MAX_DESC_CHARS = 599
+CLAIM_LABEL_MAP = {
+    "claude": "claude_working",
+    "gpt": "dot_working",
+    "dot": "dot_working",
+    "agy": "dot_working",
+}
+
+
+def redact(text: str | None) -> str:
+    return SECRET.sub("[hidden]", str(text or ""))
+
+
+def cfg() -> dict:
+    path = os.environ.get("INBOX_CC_CONFIG") or os.path.join(ROOT, "config.json")
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def active_board() -> dict:
+    c = cfg()
+    return c["boards"][c["board"]]
+
+
+def local_ts(ts: float | None = None, fmt: str = "%b %d %Y at %H:%M") -> str:
+    return datetime.datetime.fromtimestamp(ts if ts is not None else time.time()).strftime(fmt)
+
+
+def claude_bin() -> str:
+    return os.environ.get("TODOIST_BOARD_CLAUDE") or "claude"
+
+
+def clerk_write(calls: list[tuple[str, dict]], want_id: bool = False) -> tuple[bool, str | None, str]:
+    """Execute fixed Todoist write tool calls via headless haiku clerk."""
+    c = cfg()
+    tools = sorted({TODOIST_PREFIX + name for name, _ in calls})
+    lines = [
+        "You are a clerk. Make exactly these tool calls, in order, with exactly these inputs. "
+        "Do not change any text. Do not make any other call."
+    ]
+    for i, (name, args) in enumerate(calls, 1):
+        lines.append(
+            f"{i}. Tool {TODOIST_PREFIX}{name} with input:\n"
+            f"{json.dumps(args, ensure_ascii=False)}"
+        )
+    lines.append(
+        "When all calls have succeeded print one line: CLERK_OK"
+        + (" TASK_ID=<the id of the task the first call created>" if want_id else "")
+        + ". If a call fails, print CLERK_FAIL and the error."
+    )
+    cmd = [
+        claude_bin(),
+        "-p",
+        "--model",
+        c.get("clerk_model", "haiku"),
+        "--no-session-persistence",
+        "--allowedTools",
+        ",".join(tools),
+    ]
+    last_out = "clerk timed out"
+    for _ in range(2):
+        try:
+            p = subprocess.run(
+                cmd,
+                input="\n\n".join(lines),
+                capture_output=True,
+                text=True,
+                env=ENV,
+                cwd=ROOT,
+                timeout=180,
+            )
+        except subprocess.TimeoutExpired:
+            continue
+        out = redact((p.stdout or "") + (("\n" + p.stderr) if p.stderr else ""))
+        last_out = out
+        if "CLERK_OK" in (p.stdout or ""):
+            m = re.search(r"TASK_ID=([A-Za-z0-9_-]+)", p.stdout or "")
+            return True, (m.group(1) if m else None), out
+        if "No such tool available" in out or "connector" in out.lower():
+            break
+    return False, None, last_out
+
+
+def clerk_query(calls: list[tuple[str, dict]], instruction: str) -> tuple[bool, object, str]:
+    """Execute read-only Todoist MCP tool calls and parse JSON between CLERK_JSON markers."""
+    c = cfg()
+    tools = sorted({TODOIST_PREFIX + name for name, _ in calls})
+    lines = [
+        "You are a read-only Todoist query clerk. Make the specified tool calls and output ONLY "
+        "valid JSON wrapped in exact marker lines CLERK_JSON_BEGIN and CLERK_JSON_END. "
+        "If any tool is missing or fails, output CLERK_FAIL followed by the exact error."
+    ]
+    for i, (name, args) in enumerate(calls, 1):
+        lines.append(
+            f"{i}. Tool {TODOIST_PREFIX}{name} with input:\n"
+            f"{json.dumps(args, ensure_ascii=False)}"
+        )
+    lines.append(instruction)
+    cmd = [
+        claude_bin(),
+        "-p",
+        "--model",
+        c.get("clerk_model", "haiku"),
+        "--no-session-persistence",
+        "--allowedTools",
+        ",".join(tools),
+    ]
+    last_out = "clerk timed out"
+    for _ in range(2):
+        try:
+            p = subprocess.run(
+                cmd,
+                input="\n\n".join(lines),
+                capture_output=True,
+                text=True,
+                env=ENV,
+                cwd=ROOT,
+                timeout=180,
+            )
+        except subprocess.TimeoutExpired:
+            continue
+        raw_stdout = p.stdout or ""
+        out = redact(raw_stdout + (("\n" + p.stderr) if p.stderr else ""))
+        last_out = out
+        m = re.search(r"CLERK_JSON_BEGIN\s*(.*?)\s*CLERK_JSON_END", raw_stdout, re.S)
+        if m:
+            try:
+                return True, json.loads(m.group(1)), out
+            except json.JSONDecodeError as e:
+                last_out = f"CLERK_FAIL invalid JSON from clerk: {e}\n{out}"
+                break
+        if "No such tool available" in out or "connector" in out.lower():
+            break
+    return False, None, last_out
+
+
+def validate_label(label: str | None) -> list[str] | None:
+    if label is None:
+        return None
+    if label == "":
+        return []
+    if label not in STATE_LABELS:
+        raise ValueError(f"label must be one of {STATE_LABELS} or empty string to clear, got {label!r}")
+    return [label]
+
+
+def validate_description(desc: str) -> str:
+    clean = redact(desc).strip()
+    if len(clean) > MAX_DESC_CHARS:
+        raise ValueError(
+            f"description is {len(clean)} chars; TEMPLATES.md limit is < 600 chars (max {MAX_DESC_CHARS})"
+        )
+    return clean
+
+
+def format_goal_description(
+    done_when: str,
+    owner: str,
+    now_text: str,
+    approved: str = "not yet: outline first",
+    try_it: str = "(none yet)",
+) -> str:
+    desc = "\n".join(
+        [
+            f"Done when:  {done_when.strip()}",
+            f"Approved:   {approved.strip()}",
+            f"Owner:      {owner.strip()}",
+            f"Now:        {now_text.strip()}",
+            f"Try it:     {try_it.strip()}",
+        ]
+    )
+    return validate_description(desc)
+
+
+def format_build_description(
+    where: str,
+    pr: str = "(pending)",
+    head: str = "(pending)",
+    spec: str = "",
+) -> str:
+    lines = [
+        f"Where:  {where.strip()}",
+        f"PR:     {pr.strip()}   Head: {head.strip()}",
+    ]
+    if spec.strip():
+        lines.append(f"Spec:   {spec.strip()}")
+    lines.extend(
+        [
+            "Subtasks:",
+            "  [ ] Checks green at head",
+            "  [ ] Review read and findings dealt with at head",
+            "  [ ] Preview or phone link works",
+            "  [ ] Merged",
+            "  [ ] Live and looked at",
+        ]
+    )
+    return validate_description("\n".join(lines))
+
+
+def rewrite_goal_fields(existing_desc: str, now_text: str | None, try_it: str | None) -> str:
+    lines = existing_desc.splitlines() if existing_desc else []
+    replaced_now = False
+    replaced_try = False
+    out_lines = []
+    for line in lines:
+        if now_text is not None and re.match(r"^\s*Now:\s*", line):
+            out_lines.append(f"Now:        {now_text.strip()}")
+            replaced_now = True
+        elif try_it is not None and re.match(r"^\s*Try it:\s*", line):
+            out_lines.append(f"Try it:     {try_it.strip()}")
+            replaced_try = True
+        else:
+            out_lines.append(line)
+    if now_text is not None and not replaced_now:
+        out_lines.append(f"Now:        {now_text.strip()}")
+    if try_it is not None and not replaced_try:
+        out_lines.append(f"Try it:     {try_it.strip()}")
+    return validate_description("\n".join(out_lines))
+
+
+def filter_pullable_tasks(tasks: list[dict], include_all: bool = False) -> list[dict]:
+    out = []
+    for t in tasks:
+        if t.get("checked") or t.get("isCompleted"):
+            continue
+        labels = set(t.get("labels") or [])
+        if labels & WORKING_LABELS:
+            continue
+        title = (t.get("content") or "").strip()
+        if not include_all and not title.startswith("Build ·"):
+            continue
+        out.append(t)
+    return out
+
+
+def format_due(due_val) -> str:
+    if isinstance(due_val, dict):
+        return str(due_val.get("string") or due_val.get("date") or "-")
+    if isinstance(due_val, str) and due_val:
+        return due_val
+    return "-"
+
+
+def emit_error(msg: str, as_json: bool = False) -> int:
+    clean = redact(msg).strip()
+    if as_json:
+        print(json.dumps({"ok": False, "error": clean}, indent=2))
+    else:
+        print(f"error: {clean}", file=sys.stderr)
+    return 1
+
+
+def cmd_projects(args: argparse.Namespace) -> int:
+    calls = [("find-projects", {}), ("find-sections", {"projectId": "<EACH_PROJECT_ID>"})]
+    if args.dry_run:
+        print(json.dumps({"dry_run": True, "command": "projects", "calls": calls}, indent=2))
+        return 0
+    ok, data, raw = clerk_query(
+        calls,
+        "First call find-projects. Then call find-sections for each project id. "
+        'Output JSON object {"projects": [...], "sections_by_project": {<projectId>: [...]}}.',
+    )
+    if not ok or not isinstance(data, dict):
+        return emit_error(raw, args.json)
+    if args.json:
+        print(json.dumps({"ok": True, **data}, indent=2))
+        return 0
+    projects = data.get("projects") or []
+    sections_map = data.get("sections_by_project") or {}
+    if not projects:
+        print("No Todoist projects found.")
+        return 0
+    for p in projects:
+        pid = p.get("id", "")
+        print(f"{p.get('name', '(unnamed)')}  [{pid}]")
+        for s in sections_map.get(pid) or []:
+            print(f"  - {s.get('name', '(unnamed)')}  [{s.get('id', '')}]")
+    return 0
+
+
+def cmd_pull(args: argparse.Namespace) -> int:
+    query_args: dict = {"limit": args.limit}
+    if args.project:
+        query_args["projectId"] = args.project
+    if args.section:
+        query_args["sectionId"] = args.section
+    calls = [("find-tasks", query_args)]
+    if args.dry_run:
+        print(json.dumps({"dry_run": True, "command": "pull", "calls": calls, "all": args.all}, indent=2))
+        return 0
+    ok, data, raw = clerk_query(
+        calls,
+        'Call find-tasks with the input above and return JSON object {"tasks": [...]} '
+        "preserving each task's id, content, projectId, sectionId, parentId, labels, due, checked/isCompleted, and description.",
+    )
+    if not ok:
+        return emit_error(raw, args.json)
+    tasks_raw = data.get("tasks", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+    pullable = filter_pullable_tasks(tasks_raw, include_all=args.all)
+    if args.json:
+        print(json.dumps({"ok": True, "count": len(pullable), "tasks": pullable}, indent=2))
+        return 0
+    if not pullable:
+        print("No unclaimed open Build tasks found.")
+        return 0
+    print(f"{'ID':<18} {'DUE':<18} {'LABELS':<22} {'TITLE'}")
+    for t in pullable:
+        tid = str(t.get("id", ""))[:18]
+        due = format_due(t.get("due"))[:18]
+        labels = ",".join(t.get("labels") or []) or "-"
+        title = str(t.get("content", ""))
+        print(f"{tid:<18} {due:<18} {labels[:22]:<22} {title}")
+    return 0
+
+
+def cmd_add_goal(args: argparse.Namespace) -> int:
+    title = args.title.strip()
+    if not title.startswith("Goal ·"):
+        title = "Goal · " + title
+    try:
+        labels = validate_label(args.label)
+        desc = format_goal_description(
+            done_when=args.done_when,
+            approved=args.approved,
+            owner=args.owner,
+            now_text=args.now,
+            try_it=args.try_it,
+        )
+    except ValueError as e:
+        return emit_error(str(e), args.json)
+
+    board = active_board()
+    task_obj: dict = {
+        "content": redact(title),
+        "projectId": args.project or board["project"],
+        "dueString": args.due.strip(),
+        "description": desc,
+    }
+    if args.section:
+        task_obj["sectionId"] = args.section
+    if labels is not None:
+        task_obj["labels"] = labels
+
+    calls = [("add-tasks", {"tasks": [task_obj]})]
+    if args.dry_run:
+        print(json.dumps({"dry_run": True, "command": "add-goal", "calls": calls}, indent=2))
+        return 0
+    ok, tid, raw = clerk_write(calls, want_id=True)
+    if not ok or not tid:
+        return emit_error(raw, args.json)
+    if args.json:
+        print(json.dumps({"ok": True, "task_id": tid, "title": task_obj["content"]}, indent=2))
+    else:
+        print(tid)
+    return 0
+
+
+def cmd_add_build(args: argparse.Namespace) -> int:
+    title = args.title.strip()
+    if not title.startswith("Build ·"):
+        title = "Build · " + title
+    try:
+        labels = validate_label(args.label)
+        desc = format_build_description(
+            where=args.where,
+            pr=args.pr,
+            head=args.head,
+            spec=args.spec,
+        )
+    except ValueError as e:
+        return emit_error(str(e), args.json)
+
+    board = active_board()
+    task_obj: dict = {
+        "content": redact(title),
+        "dueString": args.due.strip(),
+        "description": desc,
+    }
+    if args.parent:
+        task_obj["parentId"] = args.parent
+    if args.project or not args.parent:
+        task_obj["projectId"] = args.project or board["project"]
+    if args.section:
+        task_obj["sectionId"] = args.section
+    if labels is not None:
+        task_obj["labels"] = labels
+
+    calls = [("add-tasks", {"tasks": [task_obj]})]
+    if args.dry_run:
+        print(json.dumps({"dry_run": True, "command": "add-build", "calls": calls}, indent=2))
+        return 0
+    ok, tid, raw = clerk_write(calls, want_id=True)
+    if not ok or not tid:
+        return emit_error(raw, args.json)
+    if args.json:
+        print(json.dumps({"ok": True, "task_id": tid, "title": task_obj["content"]}, indent=2))
+    else:
+        print(tid)
+    return 0
+
+
+def cmd_claim(args: argparse.Namespace) -> int:
+    label = CLAIM_LABEL_MAP[args.by]
+    due = args.due.strip() if args.due else local_ts(time.time() + 2 * 3600)
+    comment = redact(args.comment) if args.comment else f"Claimed by {args.by} at {local_ts(fmt='%H:%M')} (due {due})."
+    change: dict = {"id": args.task_id, "labels": [label], "dueString": due}
+    if args.section:
+        change["sectionId"] = args.section
+    calls = [
+        ("update-tasks", {"tasks": [change]}),
+        ("add-comments", {"comments": [{"taskId": args.task_id, "content": comment}]}),
+    ]
+    if args.dry_run:
+        print(json.dumps({"dry_run": True, "command": "claim", "calls": calls}, indent=2))
+        return 0
+    ok, _, raw = clerk_write(calls)
+    if not ok:
+        return emit_error(raw, args.json)
+    if args.json:
+        print(json.dumps({"ok": True, "task_id": args.task_id, "label": label, "due": due}, indent=2))
+    else:
+        print(f"claimed {args.task_id} ({label})")
+    return 0
+
+
+def cmd_update(args: argparse.Namespace) -> int:
+    try:
+        labels = validate_label(args.label)
+    except ValueError as e:
+        return emit_error(str(e), args.json)
+
+    new_desc = None
+    if args.description is not None:
+        try:
+            new_desc = validate_description(args.description)
+        except ValueError as e:
+            return emit_error(str(e), args.json)
+    elif args.now is not None or args.try_it is not None:
+        if args.dry_run:
+            new_desc = rewrite_goal_fields("", args.now, args.try_it)
+        else:
+            ok, data, raw = clerk_query(
+                [("find-tasks", {"ids": [args.task_id], "limit": 1})],
+                'Call find-tasks (or find-tasks with the task id) and return JSON {"description": "<current description>"}.',
+            )
+            if not ok or not isinstance(data, dict):
+                return emit_error(raw, args.json)
+            existing = data.get("description") or ""
+            try:
+                new_desc = rewrite_goal_fields(existing, args.now, args.try_it)
+            except ValueError as e:
+                return emit_error(str(e), args.json)
+
+    change: dict = {"id": args.task_id}
+    if args.section:
+        change["sectionId"] = args.section
+    if labels is not None:
+        change["labels"] = labels
+    if args.due:
+        change["dueString"] = args.due.strip()
+    if new_desc is not None:
+        change["description"] = new_desc
+
+    calls: list[tuple[str, dict]] = []
+    if len(change) > 1:
+        calls.append(("update-tasks", {"tasks": [change]}))
+    if args.comment:
+        calls.append(("add-comments", {"comments": [{"taskId": args.task_id, "content": redact(args.comment)}]}))
+    if not calls:
+        return emit_error("nothing to update (specify --section, --label, --now, --try-it, --due, --description, or --comment)", args.json)
+
+    if args.dry_run:
+        print(json.dumps({"dry_run": True, "command": "update", "calls": calls}, indent=2))
+        return 0
+    ok, _, raw = clerk_write(calls)
+    if not ok:
+        return emit_error(raw, args.json)
+    if args.json:
+        print(json.dumps({"ok": True, "task_id": args.task_id}, indent=2))
+    else:
+        print(f"updated {args.task_id}")
+    return 0
+
+
+def cmd_complete(args: argparse.Namespace) -> int:
+    calls: list[tuple[str, dict]] = []
+    if args.comment:
+        calls.append(("add-comments", {"comments": [{"taskId": args.task_id, "content": redact(args.comment)}]}))
+    calls.append(("complete-tasks", {"ids": [args.task_id]}))
+    if args.dry_run:
+        print(json.dumps({"dry_run": True, "command": "complete", "calls": calls}, indent=2))
+        return 0
+    ok, _, raw = clerk_write(calls)
+    if not ok:
+        return emit_error(raw, args.json)
+    if args.json:
+        print(json.dumps({"ok": True, "task_id": args.task_id, "completed": True}, indent=2))
+    else:
+        print(f"completed {args.task_id}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="todoist-board",
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_proj = sub.add_parser("projects", help="List Todoist projects and their sections")
+    p_proj.add_argument("--json", action="store_true")
+    p_proj.add_argument("--dry-run", action="store_true")
+    p_proj.set_defaults(fn=cmd_projects)
+
+    p_pull = sub.add_parser("pull", help="List unclaimed open Build tasks")
+    p_pull.add_argument("--project", help="Filter by Todoist project ID")
+    p_pull.add_argument("--section", help="Filter by Todoist section ID")
+    p_pull.add_argument("--limit", type=int, default=100)
+    p_pull.add_argument("--all", action="store_true", help="Include non-Build open unclaimed tasks too")
+    p_pull.add_argument("--json", action="store_true")
+    p_pull.add_argument("--dry-run", action="store_true")
+    p_pull.set_defaults(fn=cmd_pull)
+
+    p_goal = sub.add_parser("add-goal", help="Create a TEMPLATES.md-compliant Goal task")
+    p_goal.add_argument("--title", required=True)
+    p_goal.add_argument("--done-when", required=True)
+    p_goal.add_argument("--owner", required=True)
+    p_goal.add_argument("--now", required=True)
+    p_goal.add_argument("--due", required=True, help="Mandatory due time (e.g. 'Dec 3 2026 at 10:00')")
+    p_goal.add_argument("--approved", default="not yet: outline first")
+    p_goal.add_argument("--try-it", default="(none yet)")
+    p_goal.add_argument("--project")
+    p_goal.add_argument("--section")
+    p_goal.add_argument("--label")
+    p_goal.add_argument("--json", action="store_true")
+    p_goal.add_argument("--dry-run", action="store_true")
+    p_goal.set_defaults(fn=cmd_add_goal)
+
+    p_build = sub.add_parser("add-build", help="Create a TEMPLATES.md-compliant Build subtask/task")
+    p_build.add_argument("--title", required=True)
+    p_build.add_argument("--where", required=True)
+    p_build.add_argument("--due", required=True, help="Mandatory due time (e.g. 'Dec 3 2026 at 10:00')")
+    p_build.add_argument("--parent", help="Parent Goal task ID")
+    p_build.add_argument("--project")
+    p_build.add_argument("--section")
+    p_build.add_argument("--pr", default="(pending)")
+    p_build.add_argument("--head", default="(pending)")
+    p_build.add_argument("--spec", default="", help="Short spec/verification command (stays <600 chars)")
+    p_build.add_argument("--label")
+    p_build.add_argument("--json", action="store_true")
+    p_build.add_argument("--dry-run", action="store_true")
+    p_build.set_defaults(fn=cmd_add_build)
+
+    p_claim = sub.add_parser("claim", help="Claim an open task for claude, gpt, dot, or agy")
+    p_claim.add_argument("task_id")
+    p_claim.add_argument("--by", required=True, choices=("claude", "gpt", "dot", "agy"))
+    p_claim.add_argument("--section")
+    p_claim.add_argument("--due")
+    p_claim.add_argument("--comment")
+    p_claim.add_argument("--json", action="store_true")
+    p_claim.add_argument("--dry-run", action="store_true")
+    p_claim.set_defaults(fn=cmd_claim)
+
+    p_upd = sub.add_parser("update", help="Update task section, label, Now/Try-it, due time, or comment")
+    p_upd.add_argument("task_id")
+    p_upd.add_argument("--section")
+    p_upd.add_argument("--label", help="One of STATE_LABELS or '' to clear")
+    p_upd.add_argument("--now")
+    p_upd.add_argument("--try-it")
+    p_upd.add_argument("--due")
+    p_upd.add_argument("--description")
+    p_upd.add_argument("--comment")
+    p_upd.add_argument("--json", action="store_true")
+    p_upd.add_argument("--dry-run", action="store_true")
+    p_upd.set_defaults(fn=cmd_update)
+
+    p_comp = sub.add_parser("complete", help="Complete a task with an optional closing comment")
+    p_comp.add_argument("task_id")
+    p_comp.add_argument("--comment")
+    p_comp.add_argument("--json", action="store_true")
+    p_comp.add_argument("--dry-run", action="store_true")
+    p_comp.set_defaults(fn=cmd_complete)
+
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

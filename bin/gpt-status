@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""gpt-status: what every ChatGPT.app / Codex (dot) thread & gpt-door worker on this Mac is doing.
+
+Companion to `claude-status` and `agy-status`.
+
+Usage:
+    gpt-status                 threads active in last 24 h + gpt-door queue
+    gpt-status --hours 72
+    gpt-status --json
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+
+CODEX_DIR = os.path.expanduser("~/.codex")
+STATE_DB = os.path.join(CODEX_DIR, "state_5.sqlite")
+SESSION_IDX = os.path.join(CODEX_DIR, "session_index.jsonl")
+INBOX_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+GPT_DOOR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gpt-door")
+
+
+def _ago(epoch_sec: float, now_ts: float) -> str:
+    sec = max(0, int(now_ts - epoch_sec))
+    if sec < 60:
+        return f"{sec}s ago"
+    if sec < 3600:
+        return f"{sec // 60}m ago"
+    if sec < 86400:
+        return f"{sec // 3600}h ago"
+    return f"{sec // 86400}d ago"
+
+
+def load_named_titles() -> dict[str, str]:
+    names: dict[str, str] = {}
+    if not os.path.isfile(SESSION_IDX):
+        return names
+    with open(SESSION_IDX, "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+                if obj.get("id") and obj.get("thread_name"):
+                    names[obj["id"]] = obj["thread_name"]
+            except Exception:
+                pass
+    return names
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="gpt-status", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--hours", type=int, default=24)
+    ap.add_argument("--json", action="store_true")
+    args = ap.parse_args()
+
+    now_ts = dt.datetime.now(dt.timezone.utc).timestamp()
+    cutoff = now_ts - args.hours * 3600
+    named = load_named_titles()
+
+    threads = []
+    if os.path.isfile(STATE_DB):
+        uri = f"file:{STATE_DB}?immutable=1"
+        with sqlite3.connect(uri, uri=True) as con:
+            cur = con.execute(
+                "SELECT id, title, cwd, updated_at, model_provider FROM threads WHERE updated_at >= ? ORDER BY updated_at DESC LIMIT 30",
+                (int(cutoff),),
+            )
+            for tid, title, cwd, updated_at, provider in cur.fetchall():
+                threads.append({
+                    "id": tid,
+                    "name": named.get(tid, ""),
+                    "title": (title or named.get(tid, "") or "(untitled)").strip().replace("\n", " ")[:80],
+                    "cwd": cwd or "",
+                    "updated_at": updated_at,
+                    "ago": _ago(float(updated_at or now_ts), now_ts),
+                })
+
+    door_items = []
+    if os.path.isfile(GPT_DOOR):
+        try:
+            raw = subprocess.check_output([sys.executable, GPT_DOOR, "status", "--json"], text=True)
+            door_items = json.loads(raw)
+        except Exception:
+            door_items = []
+
+    payload = {
+        "as_of": dt.datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "threads": threads,
+        "gpt_door": door_items,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    working = sum(1 for d in door_items if d.get("state") == "working")
+    queued = sum(1 for d in door_items if d.get("state") == "queued")
+    print(f"ChatGPT.app / Codex on this Mac, {payload['as_of']} (last {args.hours} h): {len(threads)} recent threads, {working} gpt-door working, {queued} queued")
+    for t in threads[:12]:
+        tag = f"★ {t['name']}" if t["name"] else t["id"][:12]
+        print(f"  {tag:<22} {t['ago']:<10} {t['title'][:72]}")
+    if door_items:
+        print("gpt-door workers:")
+        for d in door_items[-10:]:
+            print(f"  {d['state']:<10} {d.get('model',''):<13} thread={(d.get('codex_session_id') or '-')[:16]:<16} {d.get('request_preview','')[:64]}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

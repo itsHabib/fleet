@@ -1,0 +1,244 @@
+#!/usr/bin/python3
+"""claude-status: the MCP server (stdio) through which dot sees and starts Claude work on this Mac.
+
+Register it with dot's Codex once:
+    codex mcp add claude-status -- /usr/bin/python3 ~/fleet/bin/claude-mcp
+
+Tools:
+    claude_now      every Claude session and door request active recently, with its state   (read-only)
+    claude_session  one session in detail: last messages, agents, pull requests             (read-only)
+    claude_door     door requests, or one request's full result                             (read-only)
+    claude_ask      hand Claude a request through the door (bin/door ask --from dot); the door's
+                    rules apply unchanged: worker rules, CC's lanes, refusals, the board
+
+Newline-delimited JSON-RPC 2.0, MCP revisions 2025-06-18 / 2025-03-26 / 2024-11-05.
+Standard library only. The read-only tools write nothing; claude_ask writes only what `door ask` writes.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import traceback
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import claude_state  # noqa: E402
+
+SUPPORTED = ("2025-06-18", "2025-03-26", "2024-11-05")
+INSTRUCTIONS = (
+    "Read-only view of the Claude side of this workstation: every Claude Code session in the Claude app, "
+    "their agents, terminal and headless runs, and requests sent through the door "
+    "(~/fleet/bin/door). Call claude_now whenever Operator asks what Claude is doing, "
+    "before writing Claude's status on the board, and on every heartbeat. Its answer is read at the moment "
+    "of the call; quote the as_of time. To give Claude work, call claude_ask (or run the door command in a "
+    "shell); it starts a Claude worker on this Mac under the operator's standing rules, and the result lands on "
+    "the Operator + Coordinator board. Nothing here messages or stops an existing Claude session.")
+RO = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
+TOOLS = [
+    {"name": "claude_now", "title": "What Claude is doing now",
+     "description": "Every Claude session active in the last `hours` (default 24) plus any session still waiting on "
+                    "Operator, each with its state (working, waiting_on_human, stuck, stopped, ready_for_review, done, "
+                    "idle), a one-line summary, what it needs from the operator, errors such as running out of usage, its "
+                    "agents at work, who started it and its pull requests. Also door requests and terminal or "
+                    "headless runs. Use this first.",
+     "inputSchema": {"type": "object", "properties": {
+         "hours": {"type": "integer", "minimum": 1, "maximum": 336, "default": 24,
+                   "description": "How far back to include sessions that are not waiting on anyone."}},
+         "additionalProperties": False},
+     "annotations": RO},
+    {"name": "claude_session", "title": "One Claude session in detail",
+     "description": "One session by id (local_…), id prefix, or words from its title: state, summary, its last few "
+                    "messages, the last thing Operator said to it, agents at work, pull requests, transcript path.",
+     "inputSchema": {"type": "object", "properties": {
+         "query": {"type": "string", "description": "Session id, id prefix, or words from the title."}},
+         "required": ["query"], "additionalProperties": False},
+     "annotations": RO},
+    {"name": "claude_door", "title": "Door requests",
+     "description": "Without an id: requests sent through the door in the last 48 hours and every open one, with "
+                    "state, board task and result line. With an id: that request's full result file.",
+     "inputSchema": {"type": "object", "properties": {
+         "id": {"type": "string", "description": "A door request id, as printed by `door ask`."}},
+         "additionalProperties": False},
+     "annotations": RO},
+    {"name": "claude_ask", "title": "Give Claude a request",
+     "description": "Hand Claude a request through the door. A Claude worker starts on this Mac within seconds "
+                    "(at most two at once; the rest wait in order), under the operator's standing rules: it may read, "
+                    "build, test, commit to a branch, open a pull request and serve a local preview; anything that "
+                    "merges, publishes, deploys, spends, deletes or touches credentials comes back as a yes/no for "
+                    "Operator. A request in one of CC's lanes goes to CC instead. A task 'Claude · ...' appears under "
+                    "Waiting on CC on the Operator + Coordinator board, and the result is posted there. Returns the request "
+                    "id; follow it with claude_door. Write the request as a brief for a colleague who knows nothing "
+                    "of the conversation: what is wanted, where, what done looks like, what not to touch, and "
+                    "the operator's own words if it is his request.",
+     "inputSchema": {"type": "object", "properties": {
+         "request": {"type": "string", "description": "The request, written as a brief."},
+         "kind": {"type": "string", "enum": ["question", "change", "build", "other"], "default": "other",
+                  "description": "question runs on a faster model; change and build on the strongest."},
+         "where": {"type": "string", "description": "The repo or folder the work is in (absolute path)."},
+         "task": {"type": "string", "description": "An existing Todoist task id to report on, instead of a new task."},
+         "timeout_minutes": {"type": "integer", "minimum": 1, "maximum": 240, "default": 45,
+                             "description": "Stop the worker after this long."},
+         "wait_seconds": {"type": "integer", "minimum": 0, "maximum": 50, "default": 0,
+                          "description": "Wait up to this long for the result before returning (questions often "
+                                         "finish in about 25 seconds)."}},
+         "required": ["request"], "additionalProperties": False},
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False,
+                     "openWorldHint": True}},
+]
+DOOR_BIN = os.path.join(claude_state.DOOR, "bin", "door")
+TASK_ID = re.compile(r"^[A-Za-z0-9]{6,40}$")
+
+
+def whole(args, key, low, high, default):
+    v = args.get(key, default)
+    if not isinstance(v, int) or isinstance(v, bool) or not low <= v <= high:
+        raise ValueError("%s must be a whole number from %d to %d" % (key, low, high))
+    return v
+
+
+def ask(args):
+    """Run `door ask --from dot` with the request on standard input; optionally wait for the result."""
+    request = args.get("request")
+    if not isinstance(request, str) or not request.strip():
+        raise ValueError("request must be a non-empty string")
+    if len(request) > 20000:
+        raise ValueError("request is longer than 20,000 characters; put the detail in a file and name it")
+    kind = args.get("kind", "other")
+    if kind not in ("question", "change", "build", "other"):
+        raise ValueError("kind must be question, change, build or other")
+    cmd = [sys.executable, DOOR_BIN, "ask", "--from", "dot", "--kind", kind,
+           "--timeout", str(whole(args, "timeout_minutes", 1, 240, 45))]
+    where, task = args.get("where"), args.get("task")
+    if where is not None:
+        if not isinstance(where, str) or not where.strip():
+            raise ValueError("where must be a folder path")
+        cmd += ["--where", where.strip()]
+    if task is not None:
+        if not isinstance(task, str) or not TASK_ID.match(task):
+            raise ValueError("task must be a Todoist task id")
+        cmd += ["--task", task]
+    wait = whole(args, "wait_seconds", 0, 50, 0)
+    p = subprocess.run(cmd + ["-"], input=request, capture_output=True, text=True, timeout=60)
+    if p.returncode != 0 or not p.stdout.strip():
+        return None, (p.stderr or p.stdout or "door ask failed").strip()
+    rid = p.stdout.strip().splitlines()[0]
+    out = {"id": rid, "state": "started",
+           "next": "A task 'Claude · ...' appears under Waiting on CC within about 15 seconds. "
+                   "Follow the request with claude_door {id}; claude_now shows it too."}
+    end = time.time() + wait
+    while True:
+        st = claude_state.read_json(os.path.join(claude_state.DOOR, "state", rid + ".json")) or {}
+        out["state"] = st.get("state", out["state"])
+        if st.get("state") not in ("queued", "working", None):
+            out["result"] = claude_state.door_result(rid)
+            out["board_task"] = st.get("task")
+            break
+        if time.time() >= end:
+            break
+        time.sleep(1)
+    return out, None
+
+
+def call(name, args):
+    if name == "claude_now":
+        hours = args.get("hours", 24)
+        if not isinstance(hours, int) or isinstance(hours, bool) or not 1 <= hours <= 336:
+            raise ValueError("hours must be a whole number from 1 to 336")
+        return claude_state.snapshot(hours)
+    if name == "claude_session":
+        query = args.get("query")
+        if not isinstance(query, str) or not query.strip():
+            raise ValueError("query must be a non-empty string")
+        found = claude_state.find_session(query)
+        return found or {"found": False, "query": query,
+                         "hint": "No session matched. claude_now lists session ids and titles."}
+    if name == "claude_door":
+        rid = args.get("id")
+        if rid is not None and (not isinstance(rid, str) or not rid.strip()):
+            raise ValueError("id must be a non-empty string")
+        if rid:
+            return {"id": rid, "result": claude_state.door_result(rid.strip())}
+        return {"requests": claude_state.door_requests(hours=48)}
+    if name == "claude_ask":
+        out, refusal = ask(args)
+        if refusal:
+            raise RuntimeError("The door did not take the request: " + refusal)
+        return out
+    raise KeyError(name)
+
+
+def reply(msg_id, result=None, error=None):
+    out = {"jsonrpc": "2.0", "id": msg_id}
+    if error:
+        out["error"] = error
+    else:
+        out["result"] = result
+    sys.stdout.write(json.dumps(out) + "\n")
+    sys.stdout.flush()
+
+
+def handle(msg, state):
+    if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0" or not isinstance(msg.get("method"), str):
+        if isinstance(msg, dict) and "id" in msg and "method" not in msg:
+            return  # a response to something we never sent; ignore
+        reply(msg.get("id") if isinstance(msg, dict) else None, error={"code": -32600, "message": "Invalid Request"})
+        return
+    method, msg_id, params = msg["method"], msg.get("id"), msg.get("params") or {}
+    is_note = "id" not in msg
+    if method == "initialize":
+        asked = params.get("protocolVersion")
+        state["ready"] = True
+        reply(msg_id, {"protocolVersion": asked if asked in SUPPORTED else SUPPORTED[0],
+                       "capabilities": {"tools": {"listChanged": False}},
+                       "serverInfo": {"name": "claude-status", "title": "Claude on this Mac", "version": "1.0.0"},
+                       "instructions": INSTRUCTIONS})
+        return
+    if is_note:
+        return  # notifications/initialized, cancelled, etc.: nothing to answer
+    if method == "ping":
+        reply(msg_id, {})
+    elif method == "tools/list":
+        reply(msg_id, {"tools": TOOLS})
+    elif method in ("resources/list", "prompts/list", "resources/templates/list"):
+        reply(msg_id, {method.split("/")[0] if method != "resources/templates/list" else "resourceTemplates": []})
+    elif method == "tools/call":
+        name, args = params.get("name"), params.get("arguments") or {}
+        if name not in {t["name"] for t in TOOLS}:
+            reply(msg_id, error={"code": -32602, "message": "Unknown tool: %s" % name})
+            return
+        if not isinstance(args, dict):
+            reply(msg_id, error={"code": -32602, "message": "arguments must be an object"})
+            return
+        try:
+            data = call(name, args)
+            reply(msg_id, {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=1)}],
+                           "structuredContent": data, "isError": False})
+        except ValueError as e:
+            reply(msg_id, {"content": [{"type": "text", "text": "Bad arguments: %s" % e}], "isError": True})
+        except RuntimeError as e:
+            reply(msg_id, {"content": [{"type": "text", "text": str(e)}], "isError": True})
+        except Exception as e:  # report, never crash the server
+            sys.stderr.write(traceback.format_exc())
+            reply(msg_id, {"content": [{"type": "text", "text": "claude-status failed: %s" % e}], "isError": True})
+    else:
+        reply(msg_id, error={"code": -32601, "message": "Method not found: %s" % method})
+
+
+def main():
+    state = {"ready": False}
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            reply(None, error={"code": -32700, "message": "Parse error"})
+            continue
+        for m in msg if isinstance(msg, list) else [msg]:
+            handle(m, state)
+
+
+if __name__ == "__main__":
+    main()

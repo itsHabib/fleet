@@ -1,0 +1,16 @@
+state/
+logs/
+scratch/
+requests/
+results/
+log.jsonl
+.lock
+__pycache__/
+*.pyc
+gpt-requests/
+gpt-state/
+gpt-results/
+gpt-logs/
+.gpt-door.lock
+config.json
+lead-lanes.md

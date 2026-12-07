@@ -1,0 +1,59 @@
+#!/usr/bin/python3
+"""claude-status: what every Claude session on this Mac is doing (same answer the MCP server gives dot).
+
+    claude-status                 sessions active in the last 24 h, door requests, other runs
+    claude-status --hours 72
+    claude-status --json
+    claude-status <words|id>      one session in detail
+"""
+import argparse
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import claude_state  # noqa: E402
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="claude-status", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("query", nargs="*", help="session id or title words for one session in detail")
+    ap.add_argument("--hours", type=int, default=24)
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+    if a.query:
+        v = claude_state.find_session(" ".join(a.query))
+        print(json.dumps(v or {"found": False}, indent=1, ensure_ascii=False))
+        return
+    s = claude_state.snapshot(a.hours)
+    if a.json:
+        print(json.dumps(s, indent=1, ensure_ascii=False))
+        return
+    print("Claude on this Mac, %s (last %d h): %s" % (
+        s["as_of"], a.hours, ", ".join("%d %s" % (n, k.replace("_", " ")) for k, n in s["counts"].items() if n)))
+    for v in s["sessions"]:
+        line = "  %-18s %-34s %-12s %s" % (v["state"], v["title"][:34], v["last_activity_ago"] or "-", v["summary"][:90])
+        print(line)
+        if v["needs_from_human"]:
+            print("  %-18s needs human: %s" % ("", v["needs_from_human"][:110]))
+        if v["error"]:
+            print("  %-18s error: %s" % ("", v["error"][:110]))
+        for g in v["agents_working"][:4]:
+            print("  %-18s agent: %s (%s)" % ("", g["doing"][:80], g["last_write"]))
+    if s["door_requests"]:
+        print("Door requests:")
+        for d in s["door_requests"][-10:]:
+            print("  %-13s %-10s %s  %s" % (d["state"], d["asked"], d["request"][:60], d["result"][:60]))
+    if s["terminal_and_headless_runs"]:
+        print("Terminal and headless runs:")
+        for o in s["terminal_and_headless_runs"][:8]:
+            print("  %-8s %-12s %-40s %s" % ("working" if o["working"] else "ended", o["last_activity_ago"],
+                                            (o["folder"] or "")[-40:], o["last_ask"][:60]))
+    hidden = {k: n for k, n in s["not_shown"].items() if n}
+    if hidden:
+        print("Not shown: " + ", ".join("%d %s" % (n, k.replace("_", " ")) for k, n in hidden.items()))
+
+
+if __name__ == "__main__":
+    main()

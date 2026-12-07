@@ -1,0 +1,35 @@
+{
+  "board": "test",
+  "boards": {
+    "test": {
+      "project": "TODOIST_TEST_PROJECT_ID",
+      "working": "TODOIST_WORKING_SECTION_ID",
+      "review": "TODOIST_REVIEW_SECTION_ID",
+      "human": "TODOIST_HUMAN_SECTION_ID",
+      "blocked": "TODOIST_BLOCKED_SECTION_ID"
+    },
+    "real": {
+      "project": "TODOIST_PROD_PROJECT_ID",
+      "working": "TODOIST_WORKING_SECTION_ID",
+      "review": "TODOIST_REVIEW_SECTION_ID",
+      "human": "TODOIST_HUMAN_SECTION_ID",
+      "blocked": "TODOIST_BLOCKED_SECTION_ID"
+    }
+  },
+  "max_workers": 6,
+  "default_timeout_min": 45,
+  "models": {
+    "question": "opus",
+    "change": "opus",
+    "build": "opus",
+    "other": "opus"
+  },
+  "clerk_model": "haiku",
+  "scratch": "/tmp/fleet-scratch",
+  "notify_dot": {
+    "enabled": false,
+    "thread": "",
+    "resume": false,
+    "codex": "codex"
+  }
+}

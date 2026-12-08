@@ -18,6 +18,8 @@
   },
   "max_workers": 6,
   "default_timeout_min": 45,
+  "default_effort": "xhigh",
+  "extra_path": [],
   "models": {
     "question": "opus",
     "change": "opus",

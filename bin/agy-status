@@ -2,6 +2,8 @@
 """agy-status: what every Antigravity (Gemini) session on this Mac is doing.
 
 Works from Claude, Codex, or Antigravity terminals (reads local SQLite + transcripts).
+Sessions with a workspace under `~/wrk` are counted in `not_shown` and never described;
+all titles, summaries, and transcript snippets pass through `SECRET`.
 
     agy-status                 sessions active in the last 24 h (plus all pinned tabs)
     agy-status --hours 72
@@ -16,7 +18,12 @@ import re
 import sqlite3
 import sys
 
-AGY_DIR = os.path.expanduser("~/.gemini/antigravity")
+BIN_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, BIN_DIR)
+from claude_state import clean, is_hidden  # noqa: E402
+
+HOME = os.environ.get("CLAUDE_STATE_HOME") or os.path.expanduser("~")
+AGY_DIR = os.environ.get("AGY_HOME") or os.path.join(HOME, ".gemini", "antigravity")
 DB_PATH = os.path.join(AGY_DIR, "conversation_summaries.db")
 ANNOT_DIR = os.path.join(AGY_DIR, "annotations")
 BRAIN_DIR = os.path.join(AGY_DIR, "brain")
@@ -59,9 +66,10 @@ def _read_pbtxt(cid: str):
     if m:
         raw_val = m.group(1)
         try:
-            info["title"] = raw_val.encode("latin-1").decode("unicode_escape").encode("latin-1").decode("utf-8")
+            decoded = raw_val.encode("latin-1").decode("unicode_escape").encode("latin-1").decode("utf-8")
         except UnicodeError:
-            info["title"] = raw_val
+            decoded = raw_val
+        info["title"] = clean(decoded, 120)
     if re.search(r'\bpinned:\s*true\b', txt):
         info["pinned"] = True
     if re.search(r'\barchived:\s*true\b', txt):
@@ -101,14 +109,14 @@ def _read_tail_turns(cid: str, max_turns: int = 3):
         if t == "USER_INPUT" and c:
             c = re.sub(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", "", c, flags=re.S)
             c = re.sub(r"</?USER_REQUEST>", "", c).strip()
-            last_user = " ".join(c.split())
-            turns.append({"role": "user", "text": last_user[:300]})
+            last_user = clean(c, 300)
+            turns.append({"role": "user", "text": last_user})
         elif t == "PLANNER_RESPONSE" and c:
-            last_agent = " ".join(c.split())
-            turns.append({"role": "agent", "text": last_agent[:300]})
+            last_agent = clean(c, 300)
+            turns.append({"role": "agent", "text": last_agent})
     return {
-        "last_user": last_user[:240],
-        "last_agent": last_agent[:240],
+        "last_user": clean(last_user, 240),
+        "last_agent": clean(last_agent, 240),
         "recent_turns": turns[-max_turns * 2 :],
     }
 
@@ -130,7 +138,6 @@ def load_sessions(hours: int = 24, include_all_for_search: bool = False):
             rows_by_id[r["conversation_id"]] = dict(r)
         con.close()
 
-    # Include newly created pinned/empty conversations present in annotations/
     if os.path.isdir(ANNOT_DIR):
         for fn in os.listdir(ANNOT_DIR):
             if fn.endswith(".pbtxt"):
@@ -151,11 +158,16 @@ def load_sessions(hours: int = 24, include_all_for_search: bool = False):
                     }
 
     sessions = []
+    hidden_work_count = 0
     archived_count = 0
     older_count = 0
     subagent_count = 0
 
     for cid, r in rows_by_id.items():
+        # Always enforce ~/wrk blackout, even on direct session search.
+        if is_hidden(r.get("workspace_uris")):
+            hidden_work_count += 1
+            continue
         if r.get("parent_conversation_id") and not include_all_for_search:
             subagent_count += 1
             continue
@@ -172,8 +184,8 @@ def load_sessions(hours: int = 24, include_all_for_search: bool = False):
         raw_status = r.get("status") or ""
         running = bool(r.get("not_fully_idle")) or "RUNNING" in raw_status
         state = "working" if running else ("pinned_idle" if ann["pinned"] else "idle")
-        title = ann["title"] or r.get("title") or "(untitled)"
-        summary = tail["last_agent"] or tail["last_user"] or r.get("preview") or ""
+        title = clean(ann["title"] or r.get("title") or "(untitled)", 120)
+        summary = clean(tail["last_agent"] or tail["last_user"] or r.get("preview") or "", 240)
 
         sessions.append({
             "id": cid,
@@ -190,8 +202,6 @@ def load_sessions(hours: int = 24, include_all_for_search: bool = False):
             "recent_turns": tail["recent_turns"],
         })
 
-    sessions.sort(key=lambda x: (not x["pinned"], x["last_modified"] == "", x["last_modified"]), reverse=False)
-    # Sort pinned first (alphabetical or most recent), then non-pinned by most recent
     pinned = sorted([s for s in sessions if s["pinned"]], key=lambda x: x["last_modified"], reverse=True)
     unpinned = sorted([s for s in sessions if not s["pinned"]], key=lambda x: x["last_modified"], reverse=True)
     ordered = pinned + unpinned
@@ -205,7 +215,12 @@ def load_sessions(hours: int = 24, include_all_for_search: bool = False):
         "hours": hours,
         "counts": counts,
         "sessions": ordered,
-        "not_shown": {"archived": archived_count, "inactive": older_count, "subagents": subagent_count},
+        "not_shown": {
+            "work_sessions_under_~/wrk": hidden_work_count,
+            "archived": archived_count,
+            "inactive": older_count,
+            "subagents": subagent_count,
+        },
     }
 
 
@@ -224,7 +239,7 @@ def main():
             if q == s["id"].lower() or q in s["id"].lower() or q in s["title"].lower():
                 print(json.dumps(s, indent=2, ensure_ascii=False))
                 return
-        print(json.dumps({"found": False, "query": q}, indent=2))
+        print(json.dumps({"found": False, "query": clean(q, 120)}, indent=2))
         return
 
     snap = load_sessions(hours=a.hours)
@@ -239,7 +254,7 @@ def main():
         print(f"  {s['state']:<13} {pin_mark}{s['title'][:30]:<30} {s['last_activity_ago']:<10} {s['summary'][:88]}")
     hidden = {k: n for k, n in snap["not_shown"].items() if n}
     if hidden:
-        print("Not shown: " + ", ".join(f"{n} {k}" for k, n in hidden.items()))
+        print("Not shown: " + ", ".join(f"{n} {k.replace('_', ' ')}" for k, n in hidden.items()))
 
 
 if __name__ == "__main__":

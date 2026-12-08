@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """gpt-status: what every ChatGPT.app / Codex (dot) thread & gpt-door worker on this Mac is doing.
 
-Companion to `claude-status` and `agy-status`.
+Companion to `claude-status` and `agy-status`. Sessions and requests under `~/wrk` are counted
+in `not_shown` and never described; all titles and previews pass through `SECRET`.
 
 Usage:
     gpt-status                 threads active in last 24 h + gpt-door queue
@@ -18,11 +19,15 @@ import sqlite3
 import subprocess
 import sys
 
-CODEX_DIR = os.path.expanduser("~/.codex")
+BIN_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, BIN_DIR)
+from claude_state import clean, is_hidden  # noqa: E402
+
+HOME = os.environ.get("CLAUDE_STATE_HOME") or os.path.expanduser("~")
+CODEX_DIR = os.environ.get("CODEX_HOME") or os.path.join(HOME, ".codex")
 STATE_DB = os.path.join(CODEX_DIR, "state_5.sqlite")
 SESSION_IDX = os.path.join(CODEX_DIR, "session_index.jsonl")
-INBOX_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-GPT_DOOR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gpt-door")
+GPT_DOOR = os.path.join(BIN_DIR, "gpt-door")
 
 
 def _ago(epoch_sec: float, now_ts: float) -> str:
@@ -48,7 +53,7 @@ def load_named_titles() -> dict[str, str]:
             try:
                 obj = json.loads(line)
                 if obj.get("id") and obj.get("thread_name"):
-                    names[obj["id"]] = obj["thread_name"]
+                    names[obj["id"]] = clean(obj["thread_name"], 80)
             except Exception:
                 pass
     return names
@@ -66,50 +71,91 @@ def main() -> int:
     named = load_named_titles()
 
     threads = []
+    hidden_threads = 0
     if os.path.isfile(STATE_DB):
         uri = f"file:{STATE_DB}?immutable=1"
         with sqlite3.connect(uri, uri=True) as con:
             cur = con.execute(
-                "SELECT id, title, cwd, updated_at, model_provider FROM threads WHERE updated_at >= ? ORDER BY updated_at DESC LIMIT 30",
+                "SELECT id, title, cwd, updated_at, model_provider FROM threads "
+                "WHERE updated_at >= ? ORDER BY updated_at DESC LIMIT 60",
                 (int(cutoff),),
             )
-            for tid, title, cwd, updated_at, provider in cur.fetchall():
+            for tid, title, cwd, updated_at, _provider in cur.fetchall():
+                if is_hidden(cwd):
+                    hidden_threads += 1
+                    continue
+                if len(threads) >= 30:
+                    continue
+                raw_title = (title or named.get(tid, "") or "(untitled)").strip()
                 threads.append({
                     "id": tid,
-                    "name": named.get(tid, ""),
-                    "title": (title or named.get(tid, "") or "(untitled)").strip().replace("\n", " ")[:80],
+                    "name": clean(named.get(tid, ""), 80),
+                    "title": clean(raw_title, 80),
                     "cwd": cwd or "",
                     "updated_at": updated_at,
                     "ago": _ago(float(updated_at or now_ts), now_ts),
                 })
 
     door_items = []
+    hidden_reqs = 0
+    gpt_root = os.environ.get("GPT_DOOR_ROOT") or os.path.dirname(BIN_DIR)
+    gpt_state_dir = os.path.join(gpt_root, "gpt-state")
+    if os.path.isdir(gpt_state_dir):
+        for fn in os.listdir(gpt_state_dir):
+            if not fn.endswith(".json"):
+                continue
+            try:
+                with open(os.path.join(gpt_state_dir, fn), "r", encoding="utf-8") as sf:
+                    st_obj = json.load(sf)
+                if is_hidden([st_obj.get("where"), st_obj.get("add_dirs") or []]):
+                    hidden_reqs += 1
+            except Exception:
+                pass
     if os.path.isfile(GPT_DOOR):
         try:
-            raw = subprocess.check_output([sys.executable, GPT_DOOR, "status", "--json"], text=True)
-            door_items = json.loads(raw)
+            raw = subprocess.check_output([sys.executable, GPT_DOOR, "status", "--all", "--json"], text=True)
+            parsed_items = json.loads(raw)
+            for item in parsed_items:
+                if is_hidden([item.get("where"), item.get("add_dirs") or []]):
+                    continue
+                item["request_preview"] = clean(item.get("request_preview", ""), 180)
+                item["result_preview"] = clean(item.get("result_preview", ""), 220)
+                door_items.append(item)
+            door_items = door_items[-20:]
         except Exception:
             door_items = []
+
+    not_shown: dict[str, int] = {"work_sessions_under_~/wrk": hidden_threads}
+    if hidden_reqs:
+        not_shown["work_requests_under_~/wrk"] = hidden_reqs
 
     payload = {
         "as_of": dt.datetime.now().strftime("%Y-%m-%d %H:%M"),
         "threads": threads,
         "gpt_door": door_items,
+        "not_shown": not_shown,
     }
     if args.json:
         print(json.dumps(payload, indent=2))
         return 0
 
-    working = sum(1 for d in door_items if d.get("state") == "working")
+    working = sum(1 for d in door_items if d.get("state") in ("working", "starting"))
     queued = sum(1 for d in door_items if d.get("state") == "queued")
-    print(f"ChatGPT.app / Codex on this Mac, {payload['as_of']} (last {args.hours} h): {len(threads)} recent threads, {working} gpt-door working, {queued} queued")
+    print(
+        f"ChatGPT.app / Codex on this Mac, {payload['as_of']} (last {args.hours} h): "
+        f"{len(threads)} recent threads, {working} gpt-door working, {queued} queued"
+    )
     for t in threads[:12]:
         tag = f"★ {t['name']}" if t["name"] else t["id"][:12]
         print(f"  {tag:<22} {t['ago']:<10} {t['title'][:72]}")
     if door_items:
         print("gpt-door workers:")
         for d in door_items[-10:]:
-            print(f"  {d['state']:<10} {d.get('model',''):<13} thread={(d.get('codex_session_id') or '-')[:16]:<16} {d.get('request_preview','')[:64]}")
+            sid = (d.get("codex_session_id") or "-")[:16]
+            print(f"  {d['state']:<11} {d.get('model',''):<14} thread={sid:<16} {d.get('request_preview','')[:64]}")
+    hidden_summary = {k: n for k, n in not_shown.items() if n}
+    if hidden_summary:
+        print("Not shown: " + ", ".join(f"{n} {k.replace('_', ' ')}" for k, n in hidden_summary.items()))
     return 0
 
 

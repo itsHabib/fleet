@@ -2,10 +2,13 @@
 """door: hand a request to a Claude worker on this Mac and get the result back.
 
     door ask [--from dot] [--kind question|change|build|other] [--where DIR]
-             [--task TODOIST_ID] [--timeout MIN] [--model NAME] [--wait SEC] TEXT|-
+             [--task TODOIST_ID] [--board NAME] [--timeout MIN] [--model NAME]
+             [--effort low|medium|high|xhigh|max] [--wait SEC] TEXT|-
     door status [--json] [--all]
+    door result ID [--json]
     door wait ID [--timeout SEC]
     door cancel ID
+    door reconcile
 
 Nothing stays running: a worker exists only while it works. State is plain files
 under this folder (requests/, state/, results/, logs/, log.jsonl). Standard
@@ -25,19 +28,30 @@ import threading
 import time
 import uuid
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from claude_state import SECRET  # noqa: E402  the same secret filter the status server uses
+BIN_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, BIN_DIR)
+from claude_state import (  # noqa: E402
+    SECRET,
+    build_worker_env,
+    is_hidden,
+    lane_hit as _shared_lane_hit,
+    lanes_text as _shared_lanes_text,
+    read_lanes as _shared_read_lanes,
+    redact_text,
+    resolve_cli_bin,
+)
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CODE_ROOT = os.path.dirname(BIN_DIR)
+ROOT = os.environ.get("DOOR_ROOT") or CODE_ROOT
 REQ, STATE, RES, LOGS = (os.path.join(ROOT, d) for d in ("requests", "state", "results", "logs"))
-HOME = os.path.expanduser("~")
-# Workers get a bare environment so nothing from the caller (dot, a Claude
-# session, a test) leaks into them.
-ENV = {"HOME": HOME, "USER": os.environ.get("USER", "operator"), "LANG": "en_US.UTF-8",
-       "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"}
+HOME = os.environ.get("CLAUDE_STATE_HOME") or os.path.expanduser("~")
 OPEN = ("queued", "working")
 RESULT_STATES = ("done", "needs_human", "blocked", "refused", "for_cc")
-LANES = os.path.join(ROOT, "lead-lanes.md")
+LANES = os.environ.get("DOOR_LANES") or (
+    os.path.join(ROOT, "lead-lanes.md")
+    if os.path.exists(os.path.join(ROOT, "lead-lanes.md"))
+    else os.path.join(CODE_ROOT, "lead-lanes.md")
+)
 READ_ONLY_ROOTS = tuple(os.path.realpath(os.path.join(HOME, *p)) for p in ((".codex",), ("Documents", "Codex")))
 TODOIST = "mcp__claude_ai_Todoist__"
 USAGE_PAT = re.compile(r"usage limit|out of (extra )?usage|rate.?limit|\b429\b|credit balance|quota", re.I)
@@ -47,8 +61,41 @@ HEARTBEAT_SEC, STALE_SEC = 10, 90
 # ---------- small helpers ----------
 
 def cfg():
-    with open(os.path.join(ROOT, "config.json")) as f:
+    cfg_path = os.environ.get("DOOR_CONFIG") or os.path.join(ROOT, "config.json")
+    if not os.path.isfile(cfg_path):
+        cfg_path = os.path.join(CODE_ROOT, "config.json")
+    if not os.path.isfile(cfg_path):
+        cfg_path = os.path.join(CODE_ROOT, "config.example.json")
+    with open(cfg_path, encoding="utf-8") as f:
         return json.load(f)
+
+
+def worker_env():
+    c = {}
+    with contextlib.suppress(OSError, ValueError):
+        c = cfg()
+    return build_worker_env(home=HOME, extra_dirs=c.get("extra_path") or ())
+
+
+def claude_executable(env=None):
+    c = {}
+    with contextlib.suppress(OSError, ValueError):
+        c = cfg()
+    override = os.environ.get("DOOR_CLAUDE_BIN") or c.get("claude_bin")
+    return resolve_cli_bin("claude", override=override, env=env or worker_env())
+
+
+def board_configured(board_name):
+    with contextlib.suppress(OSError, ValueError, KeyError):
+        b = (cfg().get("boards") or {}).get(board_name) or {}
+        proj = str(b.get("project") or "").strip()
+        return bool(proj and not proj.startswith("TODOIST_") and b.get("enabled", True) is not False)
+    return False
+
+
+def rules_file_path():
+    cand = os.path.join(ROOT, "worker-rules.md")
+    return cand if os.path.isfile(cand) else os.path.join(CODE_ROOT, "worker-rules.md")
 
 
 def utc():
@@ -66,6 +113,7 @@ def local(ts, fmt="%b %d %Y at %H:%M"):
 
 @contextlib.contextmanager
 def locked():
+    os.makedirs(ROOT, exist_ok=True)
     with open(os.path.join(ROOT, ".lock"), "w") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         yield
@@ -76,21 +124,23 @@ def spath(rid, ext="json"):
 
 
 def load(rid):
-    with open(spath(rid)) as f:
+    with open(spath(rid), encoding="utf-8") as f:
         return json.load(f)
 
 
 def save(st):
+    os.makedirs(STATE, exist_ok=True)
     tmp = spath(st["id"], "tmp.%d" % os.getpid())
-    with open(tmp, "w") as f:
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(st, f, indent=1)
     os.replace(tmp, spath(st["id"]))
 
 
 def log(rid, event, **kw):
     rec = {"t": utc(), "id": rid, "event": event}
-    rec.update(kw)
-    with open(os.path.join(ROOT, "log.jsonl"), "a") as f:
+    for k, v in kw.items():
+        rec[k] = redact_text(v) if isinstance(v, str) else v
+    with open(os.path.join(ROOT, "log.jsonl"), "a", encoding="utf-8") as f:
         f.write(json.dumps(rec) + "\n")
 
 
@@ -107,6 +157,8 @@ def update(rid, event=None, **fields):
 
 def all_states():
     out = []
+    if not os.path.isdir(STATE):
+        return out
     for name in sorted(os.listdir(STATE)):
         if name.endswith(".json"):
             with contextlib.suppress(ValueError, OSError):
@@ -139,30 +191,52 @@ def hb_age(rid):
         return 1e9
 
 
-def read_result(rid):
-    """Return (state, text) if the worker left a well-formed result file."""
+def scrub_result_file(rid):
+    """Ensure results/<rid>.md on disk is scrubbed through SECRET before anything reads it."""
+    p = os.path.join(RES, rid + ".md")
     try:
-        with open(os.path.join(RES, rid + ".md")) as f:
-            text = f.read()
+        with open(p, encoding="utf-8", errors="replace") as f:
+            raw = f.read()
     except OSError:
+        return ""
+    cleaned = redact_text(raw)
+    if cleaned != raw:
+        tmp = p + ".tmp.%d" % os.getpid()
+        with open(tmp, "w", encoding="utf-8") as wf:
+            wf.write(cleaned)
+        os.replace(tmp, p)
+    return cleaned
+
+
+def read_result(rid):
+    """Return (state, scrubbed_text) if the worker left a well-formed result file."""
+    text = scrub_result_file(rid)
+    if not text:
         return None, ""
     first = next((l for l in text.splitlines() if l.strip()), "")
     m = re.match(r"^state:\s*(\w+)\s*$", first.strip())
-    if m and m.group(1) in RESULT_STATES:
+    if m and m.group(1) in RESULT_STATES + ("cancelled", "failed"):
         return m.group(1), text
     return None, text
 
 
-def write_failure(st, reason, detail):
-    text = ("state: failed\n# Worker stopped without a result: %s\n\n## What changed\nUnknown. The worker did not "
+def write_failure(st, reason, detail, state_hdr="failed"):
+    clean_reason = redact_text(reason)
+    clean_detail = redact_text(detail)
+    text = ("state: %s\n# Worker stopped without a result: %s\n\n## What changed\nUnknown. The worker did not "
             "report. Check the branch door/%s if this was a code request.\n\n## How to open it\n"
             "Resume the same worker with its memory intact:\n    cd %s && claude --resume %s\n\n"
             "## Checked by me\nnothing (written by the door, not by a worker)\n\n## Not checked\neverything\n\n"
             "## Waiting on Human\nnothing; dot can ask again or give this to a Codex lane\n\n## Evidence\n%s\n"
-            % (reason, st["id"], st["cwd"], st["session_id"], detail))
-    with open(os.path.join(RES, st["id"] + ".md"), "w") as f:
+            % (state_hdr, clean_reason, st["id"], st["cwd"], st["session_id"], clean_detail))
+    os.makedirs(RES, exist_ok=True)
+    with open(os.path.join(RES, st["id"] + ".md"), "w", encoding="utf-8") as f:
         f.write(text)
     return text
+
+
+def exit_code_for_state(state):
+    return {"done": 0, "needs_human": 2, "refused": 4, "for_cc": 5}.get(state, 3)
 
 
 # ---------- board clerk: the only thing that writes to Todoist ----------
@@ -170,6 +244,10 @@ def write_failure(st, reason, detail):
 def clerk(calls, want_id=False):
     """Run fixed Todoist calls through a small headless model with only those tools allowed."""
     c = cfg()
+    w_env = worker_env()
+    c_bin = claude_executable(w_env)
+    if not c_bin:
+        return False, None, "claude CLI not found in worker PATH (%s)" % w_env.get("PATH", "")
     tools = sorted({TODOIST + name for name, _ in calls})
     lines = ["You are a clerk. Make exactly these tool calls, in order, with exactly these inputs. "
              "Do not change any text. Do not make any other call."]
@@ -178,48 +256,57 @@ def clerk(calls, want_id=False):
     lines.append("When all calls have succeeded print one line: CLERK_OK" +
                  (" TASK_ID=<the id of the task the first call created>" if want_id else "") +
                  ". If a call fails, print CLERK_FAIL and the error.")
-    cmd = ["claude", "-p", "--model", c.get("clerk_model", "haiku"), "--no-session-persistence",
+    cmd = [c_bin, "-p", "--model", c.get("clerk_model", "haiku"), "--no-session-persistence",
            "--allowedTools", ",".join(tools)]
+    last_err = "clerk timed out"
     for _ in range(2):
         try:
-            p = subprocess.run(cmd, input="\n\n".join(lines), capture_output=True, text=True, env=ENV,
+            p = subprocess.run(cmd, input="\n\n".join(lines), capture_output=True, text=True, env=w_env,
                                cwd=ROOT, timeout=180)
         except subprocess.TimeoutExpired:
             continue
-        out = p.stdout or ""
-        if "CLERK_OK" in out:
-            m = re.search(r"TASK_ID=([A-Za-z0-9]+)", out)
+        except OSError as e:
+            return False, None, redact_text(str(e))
+        out = redact_text((p.stdout or "") + (p.stderr or ""))
+        last_err = out
+        if "CLERK_OK" in (p.stdout or ""):
+            m = re.search(r"TASK_ID=([A-Za-z0-9]+)", p.stdout or "")
             return True, (m.group(1) if m else None), out
-    return False, None, (p.stdout + p.stderr if "p" in dir() else "clerk timed out")
+    return False, None, last_err
 
 
 def board_pickup(st, body):
+    if not board_configured(st.get("board")):
+        return True, st.get("task"), "board disabled or unconfigured"
     b = cfg()["boards"][st["board"]]
     due = local(st["deadline"])
     note = "Claude worker started %s (request %s, from %s). It must be finished by %s." % (
         local(time.time(), "%H:%M"), st["id"], st["from"], local(st["deadline"], "%H:%M"))
+    clean_body = redact_text(body[:1500])
     if st.get("task"):
         ok, _, out = clerk([("add-comments", {"comments": [{"taskId": st["task"], "content": note}]}),
                             ("update-tasks", {"tasks": [{"id": st["task"], "sectionId": b["working"], "dueString": due}]})])
         return ok, st["task"], out
     ok, tid, out = clerk([("add-tasks", {"tasks": [{
-        "content": "Claude · " + st["title"], "projectId": b["project"], "sectionId": b["working"],
+        "content": "Claude · " + redact_text(st["title"]), "projectId": b["project"], "sectionId": b["working"],
         "labels": ["claude_working"], "dueString": due,
-        "description": note + "\n\n" + body[:1500]}]})], want_id=True)
+        "description": note + "\n\n" + clean_body}]})], want_id=True)
     return ok and bool(tid), tid, out
 
 
 def board_finish(st, state, text):
+    if not board_configured(st.get("board")):
+        return True, st.get("task"), "board disabled or unconfigured"
     b = cfg()["boards"][st["board"]]
     section = {"done": b["review"], "refused": b["review"], "needs_human": b.get("human", b.get("operator", "")),
                "for_cc": b["working"]}.get(state, b["blocked"])
     label = {"needs_human": ["needs_human"], "blocked": ["blocked"], "failed": ["blocked"],
-             "for_cc": ["for_cc"]}.get(state, [])
+             "cancelled": ["blocked"], "for_cc": ["for_cc"]}.get(state, [])
     head = {"done": "RESULT", "refused": "REFUSED", "needs_human": "NEEDS HUMAN", "for_cc": "FOR CC",
-            "blocked": "BLOCKED", "failed": "BLOCKED (worker failed)"}[state]
+            "blocked": "BLOCKED", "cancelled": "CANCELLED", "failed": "BLOCKED (worker failed)"}.get(state, "BLOCKED")
     comment = "%s · request %s · %s\n\n%s" % (head, st["id"], local(time.time(), "%H:%M"),
                                               SECRET.sub("[hidden]", text[:6000]))
-    due = local(time.time() + 24 * 3600)  # whoever holds it next has a day before it shows as stalled
+    due = local(time.time() + 24 * 3600)
     if st.get("task"):
         change = {"id": st["task"], "sectionId": section, "dueString": due}
         if st.get("task_made_by_door"):
@@ -228,7 +315,7 @@ def board_finish(st, state, text):
                             ("update-tasks", {"tasks": [change]})])
         return ok, st["task"], out
     ok, tid, out = clerk([("add-tasks", {"tasks": [{
-        "content": "Claude · " + st["title"], "projectId": b["project"], "sectionId": section,
+        "content": "Claude · " + redact_text(st["title"]), "projectId": b["project"], "sectionId": section,
         "labels": label, "dueString": due, "description": comment}]})], want_id=True)
     return ok and bool(tid), tid, out
 
@@ -236,22 +323,20 @@ def board_finish(st, state, text):
 # ---------- telling dot (off unless config.json turns it on) ----------
 
 def notify_dot(st, state, text):
-    """Queue a one-line message into dot's Codex thread when a request finishes.
-
-    Controlled by config.json "notify_dot": {"enabled": false, "thread": "", "codex": <path>, "resume": false}.
-    With resume false the line waits in dot's thread until dot's next turn; with resume true Codex also
-    tries to wake the thread. Never raises: a failure is logged and the request's result stands."""
+    """Queue a one-line message into dot's Codex thread when a request finishes."""
     n = cfg().get("notify_dot") or {}
     if not n.get("enabled") or not n.get("thread"):
         return
+    w_env = worker_env()
+    codex_exe = resolve_cli_bin("codex", override=n.get("codex"), env=w_env) or (n.get("codex") or "codex")
     heading = next((l.lstrip("# ").strip() for l in text.splitlines() if l.startswith("#")), "")
     msg = SECRET.sub("[hidden]", "Claude request %s finished: %s. %s Board task: %s. Full result: claude_door "
                                  "with id %s." % (st["id"], state, heading[:300], st.get("task") or "none", st["id"]))
-    cmd = [n.get("codex") or "codex", "queue", "--thread", n["thread"], "--message", msg]
+    cmd = [codex_exe, "queue", "--thread", n["thread"], "--message", msg]
     if n.get("resume"):
         cmd.append("--resume")
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, env=ENV, timeout=60)
+        p = subprocess.run(cmd, capture_output=True, text=True, env=w_env, timeout=60)
         if p.returncode == 0:
             log(st["id"], "notified_dot", thread=n["thread"])
         else:
@@ -263,63 +348,31 @@ def notify_dot(st, state, text):
 # ---------- CC's lanes: places door workers stay out of ----------
 
 def read_lanes():
-    """Lines of lead-lanes.md as (path, note). A path is absolute, or <repo>:<path in repo>."""
-    out = []
-    with contextlib.suppress(OSError):
-        with open(LANES) as f:
-            for line in f:
-                line = line.strip()
-                if line and not line.startswith("#"):
-                    path, _, note = line.partition("|")
-                    out.append((path.strip(), note.strip()))
-    return out
-
-
-def git_repo(path):
-    """(repo name from its origin, path inside the repo) for a folder in a checkout, else (None, None)."""
-    def git(*args):
-        p = subprocess.run(["git", "-C", path] + list(args), capture_output=True, text=True, env=ENV)
-        return p.stdout.strip() if p.returncode == 0 else ""
-    top = git("rev-parse", "--show-toplevel")
-    if not top:
-        return None, None
-    url = git("config", "--get", "remote.origin.url")
-    name = re.sub(r"\.git$", "", re.split(r"[/:]", url.rstrip("/"))[-1]) if url else os.path.basename(top)
-    rel = os.path.relpath(os.path.realpath(path), os.path.realpath(top))
-    return name, ("" if rel == "." else rel)
+    """Lines or Markdown table rows of lead-lanes.md as (path, note)."""
+    return _shared_read_lanes(LANES)
 
 
 def lane_hit(cwd):
-    """The lane that contains this folder, or None. A folder that only contains a lane is not a hit:
-    the worker is told to stay out of the lane inside it."""
-    real = os.path.realpath(cwd)
-    repo = None
-    for path, note in read_lanes():
-        if ":" in path and not path.startswith(("/", "~")):
-            repo = repo or git_repo(real)
-            lrepo, _, lpath = path.partition(":")
-            lpath = lpath.strip().strip("/")
-            if repo[0] == lrepo.strip() and (repo[1] == lpath or repo[1].startswith(lpath + "/")):
-                return path, note
-        else:
-            p = os.path.realpath(os.path.expanduser(path))
-            if real == p or real.startswith(p + os.sep):
-                return path, note
-    return None
+    """The lane that contains this folder, or None."""
+    return _shared_lane_hit(cwd, LANES, env=worker_env())
 
 
 def lanes_text():
-    lines = ["- %s%s" % (p, (": " + n) if n else "") for p, n in read_lanes()]
-    return "\n".join(lines) or "(none right now)"
+    return _shared_lanes_text(LANES)
 
 
 # ---------- starting and running workers ----------
 
 def spawn(verb, rid):
-    with open(os.path.join(LOGS, rid + ".wrapper.log"), "a") as out:
+    os.makedirs(LOGS, exist_ok=True)
+    child_env = worker_env()
+    for k in ("DOOR_ROOT", "DOOR_CONFIG", "DOOR_LANES", "DOOR_CLAUDE_BIN", "CLAUDE_STATE_HOME"):
+        if k in os.environ:
+            child_env[k] = os.environ[k]
+    with open(os.path.join(LOGS, rid + ".wrapper.log"), "a", encoding="utf-8") as out:
         subprocess.Popen([sys.executable, os.path.abspath(__file__), verb, rid],
                          stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
-                         env=ENV, cwd=ROOT, start_new_session=True)
+                         env=child_env, cwd=ROOT, start_new_session=True)
 
 
 def route_to_cc(st, hit):
@@ -332,27 +385,42 @@ def route_to_cc(st, hit):
             "## Not checked\nn/a\n\n## Waiting on Human\nnothing; CC picks this up from Waiting on CC\n\n"
             "## Evidence\n%s\n" % (path, os.path.join(REQ, st["id"] + ".md"), st["cwd"], path,
                                    note or "off limits", LANES, LANES))
-    with open(os.path.join(RES, st["id"] + ".md"), "w") as f:
-        f.write(text)
+    os.makedirs(RES, exist_ok=True)
+    with open(os.path.join(RES, st["id"] + ".md"), "w", encoding="utf-8") as f:
+        f.write(redact_text(text))
     st.update(state="for_cc", reason="CC's lane " + path, started=utc(), finished=utc())
     save(st)
     log(st["id"], "routed_to_cc", state="for_cc", reason=path)
-    spawn("_finish", st["id"])
+    if board_configured(st.get("board")) or (cfg().get("notify_dot") or {}).get("enabled"):
+        spawn("_finish", st["id"])
+
+
+def cancel_queued_locked(st):
+    """Cancel a queued request while holding the lock so dispatch never starts it."""
+    write_failure(st, "cancelled by door cancel before worker started", "cancelled while queued", state_hdr="cancelled")
+    st.update(state="cancelled", cancelled=True, reason="cancelled while queued", finished=utc())
+    save(st)
+    log(st["id"], "cancelled", state="cancelled", reason="cancelled while queued")
 
 
 def dispatch():
     """Start queued requests while fewer than max_workers are working."""
+    dispatched = 0
     with locked():
         states = all_states()
         working = sum(1 for s in states if s["state"] == "working")
+        max_w = cfg().get("max_workers", 2)
         for st in states:
             if st["state"] != "queued":
+                continue
+            if st.get("cancelled"):
+                cancel_queued_locked(st)
                 continue
             hit = lane_hit(st["cwd"]) if st["cwd"] != st["scratch"] else None
             if hit:
                 route_to_cc(st, hit)
                 continue
-            if working >= cfg().get("max_workers", 2):
+            if working >= max_w:
                 continue
             st.update(state="working", started=utc(), deadline=time.time() + st["timeout_min"] * 60)
             save(st)
@@ -360,66 +428,104 @@ def dispatch():
             log(st["id"], "picked_up", state="working")
             spawn("_run", st["id"])
             working += 1
+            dispatched += 1
+    return dispatched
 
 
 def sweep():
     """Close out requests whose wrapper is gone (killed, crash, restart)."""
+    swept = 0
     for st in all_states():
         if st["state"] != "working" or hb_age(st["id"]) < STALE_SEC or alive(st.get("wrapper_pid")):
             continue
         with contextlib.suppress(OSError, TypeError):
-            os.killpg(st.get("worker_pgid"), signal.SIGTERM)  # our own orphaned worker, if any
+            os.killpg(st.get("worker_pgid"), signal.SIGTERM)
         state, text = read_result(st["id"])
         if not state:
-            state = "failed"
-            write_failure(st, "the door process running it disappeared (killed or the Mac restarted)",
-                          "last heartbeat %s" % local(time.time() - hb_age(st["id"]), "%H:%M:%S"))
+            state = "cancelled" if st.get("cancelled") else "failed"
+            reason = "cancelled by door cancel" if st.get("cancelled") else (
+                "the door process running it disappeared (killed or the Mac restarted)"
+            )
+            write_failure(st, reason, "last heartbeat %s" % local(time.time() - hb_age(st["id"]), "%H:%M:%S"),
+                          state_hdr=state)
         update(st["id"], "lost" if state == "failed" else "recovered", state=state,
-               reason="lost" if state == "failed" else None, finished=utc())
-        spawn("_finish", st["id"])
+               reason="lost" if state == "failed" else st.get("reason"), finished=utc())
+        if board_configured(st.get("board")) or (cfg().get("notify_dot") or {}).get("enabled"):
+            spawn("_finish", st["id"])
+        swept += 1
+    return swept
 
 
 def worker_prompt(st, body):
-    with open(os.path.join(ROOT, "worker-rules.md")) as f:
+    with open(rules_file_path(), encoding="utf-8") as f:
         rules = f.read()
-    for k, v in {"{id}": st["id"], "{from}": st["from"], "{deadline}": local(st["deadline"], "%H:%M"),
-                 "{scratch}": st["scratch"], "{result_path}": os.path.join(RES, st["id"] + ".md"),
-                 "{lanes}": lanes_text()}.items():
+    scratch_root = cfg().get("scratch", "/tmp/fleet-scratch")
+    replacements = {
+        "{provider}": "Claude",
+        "{door_name}": "door",
+        "{fleet_root}": ROOT,
+        "{scratch_root}": scratch_root,
+        "{id}": st["id"],
+        "{from}": st["from"],
+        "{deadline}": local(st["deadline"], "%H:%M"),
+        "{scratch}": st["scratch"],
+        "{result_path}": os.path.join(RES, st["id"] + ".md"),
+        "{lanes}": lanes_text(),
+    }
+    for k, v in replacements.items():
         rules = rules.replace(k, v)
     return rules + "\n\n# The request (kind: %s)\n\n%s\n" % (st["kind"], body)
 
 
 def run_worker(st, prompt, attempt, resume):
-    """One headless run. Returns (exit_code or 'timeout', text of its output)."""
+    """One headless run. Returns (exit_code or 'timeout' or 'missing_cli', scrubbed tail of output)."""
+    os.makedirs(LOGS, exist_ok=True)
     out_path = os.path.join(LOGS, "%s.%d.json" % (st["id"], attempt))
+    w_env = worker_env()
+    c_bin = claude_executable(w_env)
+    if not c_bin:
+        msg = "claude CLI executable not found in worker PATH (%s)" % w_env.get("PATH", "")
+        with open(out_path, "w", encoding="utf-8") as out:
+            out.write(redact_text(msg) + "\n")
+        return "missing_cli", redact_text(msg)
+
     effort = st.get("effort") or cfg().get("default_effort", "xhigh")
-    cmd = ["claude", "-p", "--model", st["model"], "--effort", effort, "--permission-mode", "auto", "--output-format", "json",
-           "--add-dir", ROOT, "--add-dir", st["scratch"]]
+    cmd = [c_bin, "-p", "--model", st["model"], "--effort", effort, "--permission-mode", "auto",
+           "--output-format", "json", "--add-dir", ROOT, "--add-dir", st["scratch"]]
     cmd += ["--resume", st["session_id"]] if resume else ["--session-id", st["session_id"], "--name", "door " + st["id"]]
-    with open(out_path, "w") as out:
-        p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT, text=True,
-                             env=ENV, cwd=st["cwd"], start_new_session=True)
-        update(st["id"], worker_pgid=p.pid, attempts=attempt)
-        p.stdin.write(prompt)
-        p.stdin.close()
+    try:
+        p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             text=True, errors="replace", env=w_env, cwd=st["cwd"], start_new_session=True)
+    except OSError as e:
+        msg = "failed to spawn %s: %s" % (c_bin, e)
+        with open(out_path, "w", encoding="utf-8") as out:
+            out.write(redact_text(msg) + "\n")
+        return "missing_cli", redact_text(msg)
+
+    update(st["id"], worker_pgid=p.pid, attempts=attempt)
+    try:
+        raw_out, _ = p.communicate(input=prompt, timeout=max(5, st["deadline"] - time.time()))
+        code = p.returncode
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(OSError):
+            os.killpg(p.pid, signal.SIGTERM)
         try:
-            code = p.wait(timeout=max(5, st["deadline"] - time.time()))
+            raw_out, _ = p.communicate(timeout=15)
         except subprocess.TimeoutExpired:
             with contextlib.suppress(OSError):
-                os.killpg(p.pid, signal.SIGTERM)
-            try:
-                p.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                with contextlib.suppress(OSError):
-                    os.killpg(p.pid, signal.SIGKILL)
-            code = "timeout"
-    with open(out_path) as f:
-        return code, f.read()[-4000:]
+                os.killpg(p.pid, signal.SIGKILL)
+            raw_out, _ = p.communicate()
+        code = "timeout"
+
+    clean_out = redact_text(raw_out or "")
+    with open(out_path, "w", encoding="utf-8") as out:
+        out.write(clean_out)
+    return code, clean_out[-4000:]
 
 
 def cmd_run(rid):
     st = update(rid, wrapper_pid=os.getpid())
-    with open(os.path.join(REQ, rid + ".md")) as f:
+    with open(os.path.join(REQ, rid + ".md"), encoding="utf-8") as f:
         body = f.read()
     stop = threading.Event()
 
@@ -428,16 +534,25 @@ def cmd_run(rid):
             touch(spath(rid, "hb"))
     threading.Thread(target=beat, daemon=True).start()
 
-    # The board write runs as its own process so the task id is recorded even if
-    # this process is killed a second later (otherwise a crash leaves two tasks).
-    with open(os.path.join(LOGS, rid + ".wrapper.log"), "a") as out:
-        pickup = subprocess.Popen([sys.executable, os.path.abspath(__file__), "_pickup", rid],
-                                  stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
-                                  env=ENV, cwd=ROOT, start_new_session=True)
+    pickup = None
+    if board_configured(st.get("board")):
+        child_env = worker_env()
+        for k in ("DOOR_ROOT", "DOOR_CONFIG", "DOOR_LANES", "DOOR_CLAUDE_BIN", "CLAUDE_STATE_HOME"):
+            if k in os.environ:
+                child_env[k] = os.environ[k]
+        with open(os.path.join(LOGS, rid + ".wrapper.log"), "a", encoding="utf-8") as out:
+            pickup = subprocess.Popen([sys.executable, os.path.abspath(__file__), "_pickup", rid],
+                                      stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                                      env=child_env, cwd=ROOT, start_new_session=True)
 
     reason, detail, attempt, resume = None, "", 0, False
     prompt = worker_prompt(st, body)
     while True:
+        if load(rid).get("cancelled"):
+            reason = "cancelled by door cancel"
+            state, text = "cancelled", write_failure(load(rid), reason, "cancelled before run attempt",
+                                                     state_hdr="cancelled")
+            break
         attempt += 1
         code, tail = run_worker(st, prompt, attempt, resume)
         log(rid, "worker_exit", code=code, attempt=attempt)
@@ -447,17 +562,23 @@ def cmd_run(rid):
         detail = "exit %s on attempt %d; log %s" % (code, attempt, os.path.join(LOGS, "%s.%d.json" % (rid, attempt)))
         if load(rid).get("cancelled"):
             reason = "cancelled by door cancel"
+            state, text = "cancelled", write_failure(load(rid), reason, detail, state_hdr="cancelled")
+            break
+        elif code == "missing_cli":
+            reason = tail.strip() or "claude CLI not found on PATH"
+            state, text = "blocked", write_failure(load(rid), reason, detail, state_hdr="blocked")
+            break
         elif code == "timeout":
             reason = "time limit of %d minutes reached" % st["timeout_min"]
         elif code != 0 and USAGE_PAT.search(tail):
             reason = "Claude usage or rate limit: " + " ".join(tail.split())[-300:]
         elif attempt == 1:
-            resume = True  # died once: continue the same conversation
+            resume = True
             prompt = ("You were interrupted before writing the result file. Check what you already did, "
                       "finish the request, and write the result file as the rules say.")
             continue
         elif attempt == 2 and "No conversation found" in tail:
-            resume = False  # died before anything was saved: start clean
+            resume = False
             st = update(rid, session_id=str(uuid.uuid4()))
             prompt = worker_prompt(st, body)
             continue
@@ -467,14 +588,18 @@ def cmd_run(rid):
             state, text = "failed", write_failure(load(rid), reason, detail)
             break
 
-    with contextlib.suppress(subprocess.TimeoutExpired):
-        pickup.wait(timeout=400)
+    if pickup is not None:
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            pickup.wait(timeout=400)
     st = load(rid)
-    ok, tid, out = board_finish(st, state, text)
-    st = update(rid, "finished", state=state, reason=reason, finished=utc(), task=tid or st.get("task"),
-                board_finish_ok=ok)
-    if not ok:
-        log(rid, "board_write_failed", detail=" ".join(out.split())[-300:])
+    if board_configured(st.get("board")):
+        ok, tid, out = board_finish(st, state, text)
+        st = update(rid, "finished", state=state, reason=reason, finished=utc(), task=tid or st.get("task"),
+                    board_finish_ok=ok)
+        if not ok:
+            log(rid, "board_write_failed", detail=" ".join(out.split())[-300:])
+    else:
+        st = update(rid, "finished", state=state, reason=reason, finished=utc())
     notify_dot(st, state, text)
     stop.set()
     dispatch()
@@ -483,7 +608,9 @@ def cmd_run(rid):
 def cmd_pickup(rid):
     """Put the request on the board (or note the pickup on its existing task)."""
     st = load(rid)
-    with open(os.path.join(REQ, rid + ".md")) as f:
+    if not board_configured(st.get("board")):
+        return
+    with open(os.path.join(REQ, rid + ".md"), encoding="utf-8") as f:
         ok, tid, out = board_pickup(st, f.read())
     if tid:
         update(rid, "on_board", task=tid, task_made_by_door=not st.get("task"), board_pickup_ok=ok)
@@ -497,44 +624,75 @@ def cmd_finish(rid):
     st = load(rid)
     _, text = read_result(rid)
     if not text:
-        with open(os.path.join(RES, rid + ".md")) as f:
-            text = f.read()
-    ok, tid, out = board_finish(st, st["state"], text)
-    st = update(rid, "board_finish", task=tid or st.get("task"), board_finish_ok=ok)
-    if not ok:
-        log(rid, "board_write_failed", detail=" ".join(out.split())[-300:])
+        with open(os.path.join(RES, rid + ".md"), encoding="utf-8") as f:
+            text = redact_text(f.read())
+    if board_configured(st.get("board")):
+        ok, tid, out = board_finish(st, st["state"], text)
+        st = update(rid, "board_finish", task=tid or st.get("task"), board_finish_ok=ok)
+        if not ok:
+            log(rid, "board_write_failed", detail=" ".join(out.split())[-300:])
     notify_dot(st, st["state"], text)
     dispatch()
 
 
 # ---------- commands dot uses ----------
 
+def make_request_id(body):
+    scrubbed = redact_text(body).replace("[hidden]", "")
+    slug = ("-".join(re.findall(r"[a-z0-9]+", scrubbed.lower())[:5]) or "request")[:36]
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    while True:
+        cand = "%s-%s-%s" % (stamp, slug, uuid.uuid4().hex[:6])
+        if not os.path.exists(spath(cand)):
+            return cand
+
+
 def cmd_ask(a):
     c = cfg()
     body = sys.stdin.read() if a.text == "-" else a.text
     if not body.strip():
         sys.exit("door: empty request")
-    rid = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + \
-        ("-".join(re.findall(r"[a-z0-9]+", body.lower())[:5]) or "request")[:40]
-    scratch = os.path.join(c["scratch"] if os.path.isdir(os.path.dirname(c["scratch"])) else os.path.join(ROOT, "scratch"), rid)
-    cwd = scratch
     if a.where:
-        cwd = os.path.realpath(os.path.expanduser(a.where))
-        if not os.path.isdir(cwd):
+        cwd_check = os.path.realpath(os.path.expanduser(a.where))
+        if not os.path.isdir(cwd_check):
             sys.exit("door: --where %s is not a folder" % a.where)
-        if any(cwd == r or cwd.startswith(r + os.sep) for r in READ_ONLY_ROOTS):
-            sys.exit("door: %s belongs to Codex; Claude workers do not work there. Name a folder under ~/dev." % cwd)
-    for d in (REQ, STATE, RES, LOGS, scratch):
-        os.makedirs(d, exist_ok=True)
-    with open(os.path.join(REQ, rid + ".md"), "w") as f:
-        f.write(body)
-    title = " ".join(body.split())[:90]
-    st = {"id": rid, "state": "queued", "from": a.sender, "kind": a.kind, "cwd": cwd, "scratch": scratch,
-          "title": title, "task": a.task, "timeout_min": a.timeout or c.get("default_timeout_min", 45),
-          "model": a.model or c["models"].get(a.kind, "opus"), "effort": a.effort or c.get("default_effort", "xhigh"),
-          "session_id": str(uuid.uuid4()),
-          "board": a.board or c["board"], "created": utc(), "attempts": 0}
+        if any(cwd_check == r or cwd_check.startswith(r + os.sep) for r in READ_ONLY_ROOTS):
+            sys.exit("door: %s belongs to Codex; Claude workers do not work there. Name a folder under ~/dev." % cwd_check)
+        if is_hidden(cwd_check) and os.environ.get("DOOR_ALLOW_HIDDEN") != "1":
+            sys.exit("door: %s is under ~/wrk (private work folder); door workers do not work there." % cwd_check)
+    else:
+        cwd_check = None
+
     with locked():
+        rid = make_request_id(body)
+        scratch_base = c.get("scratch", "/tmp/fleet-scratch")
+        scratch = os.path.join(
+            scratch_base if os.path.isdir(os.path.dirname(scratch_base)) else os.path.join(ROOT, "scratch"),
+            rid,
+        )
+        cwd = cwd_check or scratch
+        for d in (REQ, STATE, RES, LOGS, scratch):
+            os.makedirs(d, exist_ok=True)
+        with open(os.path.join(REQ, rid + ".md"), "w", encoding="utf-8") as f:
+            f.write(body)
+        title = redact_text(" ".join(body.split()))[:90]
+        st = {
+            "id": rid,
+            "state": "queued",
+            "from": a.sender,
+            "kind": a.kind,
+            "cwd": cwd,
+            "scratch": scratch,
+            "title": title,
+            "task": a.task,
+            "timeout_min": a.timeout or c.get("default_timeout_min", 45),
+            "model": a.model or (c.get("models") or {}).get(a.kind, "opus"),
+            "effort": a.effort or c.get("default_effort", "xhigh"),
+            "session_id": str(uuid.uuid4()),
+            "board": a.board or c.get("board", "test"),
+            "created": utc(),
+            "attempts": 0,
+        }
         save(st)
         log(rid, "asked", state="queued", kind=a.kind, sender=a.sender)
     sweep()
@@ -545,26 +703,77 @@ def cmd_ask(a):
 
 
 def wait(rid, seconds):
+    rid = os.path.basename(rid)
     end = time.time() + seconds
     while True:
         sweep()
-        st = load(rid)
+        dispatch()
+        try:
+            st = load(rid)
+        except OSError:
+            sys.stderr.write("door: no request with id %s\n" % rid)
+            return 1
+        if is_hidden(st.get("cwd")):
+            print("door: request %s is under ~/wrk and is not shown" % rid)
+            return 3
         if st["state"] not in OPEN:
-            with open(os.path.join(RES, rid + ".md")) as f:
-                print(f.read())
-            return {"done": 0, "needs_human": 2, "refused": 4, "for_cc": 5}.get(st["state"], 3)
+            text = scrub_result_file(rid)
+            print(text)
+            return exit_code_for_state(st["state"])
         if time.time() >= end:
             print("door: %s is still %s" % (rid, st["state"]))
             return 124
-        time.sleep(2)
+        time.sleep(1)
+
+
+def cmd_result(a):
+    sweep()
+    dispatch()
+    rid = os.path.basename(a.id)
+    try:
+        st = load(rid)
+    except OSError:
+        msg = "No request with id %s." % rid
+        if a.json:
+            print(json.dumps({"id": rid, "found": False, "error": msg}, indent=1))
+        else:
+            sys.stderr.write("door: " + msg + "\n")
+        sys.exit(1)
+    if is_hidden(st.get("cwd")):
+        msg = "Request %s is under ~/wrk and is not shown." % rid
+        if a.json:
+            print(json.dumps({"id": rid, "hidden": True, "error": msg}, indent=1))
+        else:
+            print("door: " + msg)
+        sys.exit(3)
+    if st["state"] in OPEN:
+        msg = "No result yet; request %s is %s." % (rid, st["state"])
+        if a.json:
+            print(json.dumps({"id": rid, "state": st["state"], "result": None, "message": msg}, indent=1))
+        else:
+            print("door: " + msg)
+        sys.exit(1)
+    text = scrub_result_file(rid)
+    if a.json:
+        print(json.dumps({"id": rid, "state": st["state"], "task": st.get("task"), "result": text}, indent=1))
+    else:
+        print(text)
+    sys.exit(exit_code_for_state(st["state"]))
 
 
 def cmd_status(a):
     sweep()
     dispatch()
-    states = all_states()
+    raw_states = all_states()
+    hidden_count = sum(1 for s in raw_states if is_hidden(s.get("cwd")))
+    states = [s for s in raw_states if not is_hidden(s.get("cwd"))]
     shown = [s for s in states if a.all or s["state"] in OPEN] + \
             ([] if a.all else [s for s in states if s["state"] not in OPEN][-8:])
+    for s in shown:
+        if "title" in s:
+            s["title"] = redact_text(s["title"])
+        if s.get("reason"):
+            s["reason"] = redact_text(s["reason"])
     if a.json:
         print(json.dumps(shown, indent=1))
         return
@@ -574,22 +783,53 @@ def cmd_status(a):
         hb = "%ds ago" % hb_age(s["id"]) if s["state"] == "working" else "-"
         print("%-8s %-13s %-8s %-6s %-9s %-10s %s" % (
             "%dm" % ((now - epoch(s["created"])) / 60), s["state"] + ("!" if s.get("reason") else ""),
-            s["kind"], s["from"][:6], hb, (s.get("task") or "-")[:10], s["id"]))
+            s["kind"], redact_text(s["from"])[:6], hb, (s.get("task") or "-")[:10], s["id"]))
     n = sum(1 for s in states if s["state"] in OPEN)
-    print("%d open, %d finished in total. Result of a request: results/<id>.md" % (n, len(states) - n))
+    extra = (" (%d hidden under ~/wrk)" % hidden_count) if hidden_count else ""
+    print("%d open, %d finished in total%s. Result of a request: door result <id>" % (n, len(states) - n, extra))
 
 
 def cmd_cancel(a):
-    st = update(a.id, "cancel", cancelled=True)
-    with contextlib.suppress(OSError, TypeError):
-        os.killpg(st.get("worker_pgid"), signal.SIGTERM)
-    print("door: asked %s to stop" % a.id)
+    rid = os.path.basename(a.id)
+    worker_pgid = None
+    with locked():
+        try:
+            st = load(rid)
+        except OSError:
+            sys.exit("door: no request with id %s" % rid)
+        if st["state"] == "queued":
+            cancel_queued_locked(st)
+            print("door: cancelled queued request %s" % rid)
+            return
+        if st["state"] not in OPEN:
+            print("door: %s is already %s" % (rid, st["state"]))
+            return
+        st["cancelled"] = True
+        save(st)
+        log(rid, "cancel")
+        worker_pgid = st.get("worker_pgid")
+    if worker_pgid:
+        with contextlib.suppress(OSError, TypeError):
+            os.killpg(worker_pgid, signal.SIGTERM)
+    print("door: asked %s to stop" % rid)
+
+
+def cmd_reconcile(_a):
+    swept = sweep()
+    started = dispatch()
+    states = [s for s in all_states() if not is_hidden(s.get("cwd"))]
+    working = sum(1 for s in states if s["state"] == "working")
+    queued = sum(1 for s in states if s["state"] == "queued")
+    print("door: reconciled (%d swept, %d started; %d working, %d queued)" % (swept, started, working, queued))
 
 
 def main():
     internal = {"_run": cmd_run, "_finish": cmd_finish, "_pickup": cmd_pickup}
     if len(sys.argv) == 3 and sys.argv[1] in internal:
         return internal[sys.argv[1]](sys.argv[2])
+    boards = ("test", "real")
+    with contextlib.suppress(OSError, ValueError):
+        boards = tuple((cfg().get("boards") or {"test": {}}).keys())
     ap = argparse.ArgumentParser(prog="door", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("ask")
@@ -600,14 +840,19 @@ def main():
     p.add_argument("--task", help="existing Todoist task id to report on, instead of creating one")
     p.add_argument("--timeout", type=int, help="minutes before the worker is stopped")
     p.add_argument("--model")
-    p.add_argument("--effort", choices=("low", "medium", "high", "xhigh", "max"), help="Claude effort level (default: xhigh)")
-    p.add_argument("--board", choices=tuple(cfg()["boards"]))
+    p.add_argument("--effort", choices=("low", "medium", "high", "xhigh", "max"),
+                   help="Claude effort level (default: xhigh)")
+    p.add_argument("--board", choices=boards)
     p.add_argument("--wait", type=int, help="block up to this many seconds and print the result")
     p.set_defaults(fn=cmd_ask)
     p = sub.add_parser("status")
     p.add_argument("--json", action="store_true")
     p.add_argument("--all", action="store_true")
     p.set_defaults(fn=cmd_status)
+    p = sub.add_parser("result")
+    p.add_argument("id")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_result)
     p = sub.add_parser("wait")
     p.add_argument("id")
     p.add_argument("--timeout", type=int, default=600)
@@ -615,6 +860,8 @@ def main():
     p = sub.add_parser("cancel")
     p.add_argument("id")
     p.set_defaults(fn=cmd_cancel)
+    p = sub.add_parser("reconcile")
+    p.set_defaults(fn=cmd_reconcile)
     a = ap.parse_args()
     for d in (REQ, STATE, RES, LOGS):
         os.makedirs(d, exist_ok=True)

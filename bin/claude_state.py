@@ -11,17 +11,37 @@ Sessions whose folder is under ~/wrk (employer work) are never described, only c
 Text taken from transcripts is shortened and passed through a secret filter.
 Used by bin/claude-mcp (the MCP server dot calls) and bin/claude-status (the same, on a terminal).
 """
+import contextlib
 import datetime
 import glob
 import json
 import os
 import re
+import shutil
+import subprocess
 import time
+import urllib.parse
 
-HOME = os.environ.get("CLAUDE_STATE_HOME") or os.path.expanduser("~")
-APP = os.path.join(HOME, "Library", "Application Support", "Claude", "claude-code-sessions")
-PROJECTS = os.path.join(HOME, ".claude", "projects")
-DOOR = os.environ.get("CLAUDE_STATE_DOOR") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+def _home():
+    return os.environ.get("CLAUDE_STATE_HOME") or os.path.expanduser("~")
+
+
+def _app_dir():
+    return os.path.join(_home(), "Library", "Application Support", "Claude", "claude-code-sessions")
+
+
+def _projects_dir():
+    return os.path.join(_home(), ".claude", "projects")
+
+
+def _door_dir():
+    return os.environ.get("CLAUDE_STATE_DOOR") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+HOME = _home()
+APP = _app_dir()
+PROJECTS = _projects_dir()
+DOOR = _door_dir()
 HIDDEN = (os.path.realpath(os.path.join(HOME, "wrk")),)  # resolved, so a symlinked home still matches
 WORKING_SEC = 300          # an agent transcript written this recently means that agent is working
 STUCK_SEC = 900            # a turn silent this long mid-way means a prompt is waiting or the session died
@@ -78,6 +98,12 @@ def ago(ts):
     return "%d h ago" % (m // 60) if m < 2880 else "%d days ago" % (m // 1440)
 
 
+def redact_text(text):
+    if not text:
+        return ""
+    return SECRET.sub("[hidden]", str(text))
+
+
 def clean(text, limit=300):
     if not text:
         return ""
@@ -85,9 +111,172 @@ def clean(text, limit=300):
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
-def is_hidden(cwd):
-    real = os.path.realpath(cwd or "/nonexistent")
-    return any(real == p or real.startswith(p + os.sep) for p in HIDDEN)
+def _extract_paths(value):
+    if not value:
+        return []
+    if isinstance(value, (list, tuple, set)):
+        out = []
+        for item in value:
+            out.extend(_extract_paths(item))
+        return out
+    s = str(value).strip()
+    if not s:
+        return []
+    if s.startswith("["):
+        with contextlib.suppress(ValueError):
+            parsed = json.loads(s)
+            if isinstance(parsed, list):
+                return _extract_paths(parsed)
+    if s.startswith("file://"):
+        u = urllib.parse.urlparse(s)
+        s = urllib.parse.unquote(u.path or "")
+    return [os.path.expanduser(s)] if s else []
+
+
+def hidden_roots(home=None):
+    base = home or _home()
+    return (os.path.realpath(os.path.join(base, "wrk")),)
+
+
+def is_hidden(cwd, home=None):
+    roots = hidden_roots(home)
+    for candidate in _extract_paths(cwd):
+        real = os.path.realpath(candidate)
+        if any(real == p or real.startswith(p + os.sep) for p in roots):
+            return True
+    return False
+
+
+_LANE_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+:[A-Za-z0-9._/-]*$")
+_TABLE_DIV_RE = re.compile(r"^\|?[\s|:-]+\|?$")
+
+
+def _valid_lane_path(path):
+    if not path:
+        return False
+    if path.startswith(("/", "~/")):
+        return len(path.rstrip("/")) > 0
+    return bool(_LANE_REPO_RE.match(path))
+
+
+def parse_lanes_text(text):
+    """Parse `lead-lanes.md` content supporting both `path | note` lines and Markdown tables."""
+    out = []
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "-" in line and _TABLE_DIV_RE.match(line):
+            continue
+        if line.startswith("|"):
+            cells = [c.strip().strip("`").strip() for c in line.strip("|").split("|")]
+            path = cells[0] if cells else ""
+            note = " — ".join(c for c in cells[1:] if c)
+        else:
+            p_part, sep, n_part = line.partition("|")
+            path = p_part.strip().strip("`").strip()
+            note = n_part.strip() if sep else ""
+        if _valid_lane_path(path):
+            out.append((path, note))
+    return out
+
+
+def read_lanes(lanes_path):
+    """Lines of lead-lanes.md as (path, note). A path is absolute/home-relative, or <repo>:<path in repo>."""
+    with contextlib.suppress(OSError):
+        with open(lanes_path, encoding="utf-8", errors="replace") as f:
+            return parse_lanes_text(f.read())
+    return []
+
+
+def git_repo(path, env=None):
+    """(repo name from its origin, path inside the repo) for a folder in a checkout, else (None, None)."""
+    def git(*args):
+        p = subprocess.run(["git", "-C", path] + list(args), capture_output=True, text=True, env=env)
+        return p.stdout.strip() if p.returncode == 0 else ""
+    top = git("rev-parse", "--show-toplevel")
+    if not top:
+        return None, None
+    url = git("config", "--get", "remote.origin.url")
+    name = re.sub(r"\.git$", "", re.split(r"[/:]", url.rstrip("/"))[-1]) if url else os.path.basename(top)
+    rel = os.path.relpath(os.path.realpath(path), os.path.realpath(top))
+    return name, ("" if rel == "." else rel)
+
+
+def lane_hit(cwd, lanes_path, env=None):
+    """The lane that contains this folder, or None."""
+    if not cwd:
+        return None
+    real = os.path.realpath(os.path.expanduser(cwd))
+    repo = None
+    for path, note in read_lanes(lanes_path):
+        if not _valid_lane_path(path):
+            continue
+        if ":" in path and not path.startswith(("/", "~")):
+            repo = repo or git_repo(real, env=env)
+            lrepo, _, lpath = path.partition(":")
+            lpath = lpath.strip().strip("/")
+            if repo[0] == lrepo.strip() and (
+                not lpath or repo[1] == lpath or repo[1].startswith(lpath + "/")
+            ):
+                return path, note
+        else:
+            p = os.path.realpath(os.path.expanduser(path))
+            if real == p or real.startswith(p + os.sep):
+                return path, note
+    return None
+
+
+def lanes_text(lanes_path):
+    lines = ["- %s%s" % (p, (": " + n) if n else "") for p, n in read_lanes(lanes_path)]
+    return "\n".join(lines) or "(none right now)"
+
+
+def build_worker_env(home=None, extra_dirs=(), tools=("claude", "codex", "gh", "git")):
+    """Construct a bare worker environment (no caller secrets/keys) while keeping installed CLIs on PATH."""
+    h = home or os.path.expanduser("~")
+    caller_path = os.environ.get("PATH", "")
+    dirs = []
+    for d in extra_dirs or ():
+        if d:
+            dirs.append(os.path.expanduser(d))
+    for tool in tools:
+        found = shutil.which(tool, path=caller_path)
+        if found:
+            dirs.append(os.path.dirname(os.path.abspath(found)))
+    dirs.extend([
+        os.path.join(h, ".local", "bin"),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+    ])
+    seen = set()
+    ordered = []
+    for d in dirs:
+        if d and d not in seen:
+            seen.add(d)
+            ordered.append(d)
+    return {
+        "HOME": h,
+        "USER": os.environ.get("USER", "operator"),
+        "LANG": "en_US.UTF-8",
+        "PATH": os.pathsep.join(ordered),
+    }
+
+
+def resolve_cli_bin(name, override=None, env=None):
+    """Resolve an executable using an explicit override or the worker's PATH."""
+    if override:
+        cand = os.path.expanduser(override)
+        if os.path.sep in cand:
+            return cand if (os.path.isfile(cand) and os.access(cand, os.X_OK)) else None
+        found = shutil.which(cand, path=(env or {}).get("PATH"))
+        return found
+    search_path = (env or {}).get("PATH") or os.environ.get("PATH", "")
+    return shutil.which(name, path=search_path)
 
 
 def mtime(path):
@@ -111,7 +300,7 @@ def transcript_index():
     """{session id: path} for every top-level transcript under ~/.claude/projects."""
     out = {}
     try:
-        folders = list(os.scandir(PROJECTS))
+        folders = list(os.scandir(_projects_dir()))
     except OSError:
         return out
     for d in folders:
@@ -341,9 +530,11 @@ def session_view(rec, path, detail=False):
 
 # ---------- the door ----------
 
-def door_requests(hours=24, open_only=False):
+def _scan_door_requests(hours=24, open_only=False):
     out = []
-    for f in sorted(glob.glob(os.path.join(DOOR, "state", "*.json"))):
+    hidden = 0
+    door_dir = _door_dir()
+    for f in sorted(glob.glob(os.path.join(door_dir, "state", "*.json"))):
         st = read_json(f)
         if not st:
             continue
@@ -351,27 +542,38 @@ def door_requests(hours=24, open_only=False):
         is_open = st.get("state") in ("queued", "working")
         if (open_only and not is_open) or (not is_open and created and now() - created > hours * 3600):
             continue
+        if is_hidden(st.get("cwd")):
+            hidden += 1
+            continue
         heading = ""
         try:
-            with open(os.path.join(DOOR, "results", st["id"] + ".md")) as r:
+            with open(os.path.join(door_dir, "results", st["id"] + ".md")) as r:
                 heading = next((l.lstrip("# ").strip() for l in r if l.startswith("#")), "")
         except OSError:
             pass
-        hb = mtime(os.path.join(DOOR, "state", st["id"] + ".hb"))
+        hb = mtime(os.path.join(door_dir, "state", st["id"] + ".hb"))
         out.append({"id": st["id"], "state": st.get("state"), "kind": st.get("kind"), "from": st.get("from"),
                     "asked": ago(created), "folder": st.get("cwd"), "request": clean(st.get("title"), 120),
                     "result": clean(heading, 200), "board_task": st.get("task"),
-                    "heartbeat": ago(hb) if is_open else None, "reason": st.get("reason")})
+                    "heartbeat": ago(hb) if is_open else None, "reason": clean(st.get("reason"), 200) if st.get("reason") else None})
+    return out, hidden
+
+
+def door_requests(hours=24, open_only=False):
+    out, _ = _scan_door_requests(hours=hours, open_only=open_only)
     return out
 
 
 def door_result(rid):
     rid = os.path.basename(rid)
+    door_dir = _door_dir()
+    st = read_json(os.path.join(door_dir, "state", rid + ".json"))
+    if st and is_hidden(st.get("cwd")):
+        return "Request %s is under ~/wrk and is not shown." % rid
     try:
-        with open(os.path.join(DOOR, "results", rid + ".md")) as f:
-            return SECRET.sub("[hidden]", f.read()[:8000])
+        with open(os.path.join(door_dir, "results", rid + ".md")) as f:
+            return SECRET.sub("[hidden]", f.read())[:8000]
     except OSError:
-        st = read_json(os.path.join(DOOR, "state", rid + ".json"))
         return ("No result yet; the request is %s." % st["state"]) if st else "No request with id %s." % rid
 
 
@@ -379,7 +581,7 @@ def door_result(rid):
 
 def app_records():
     out = []
-    for f in glob.glob(os.path.join(APP, "*", "*", "local_*.json")):
+    for f in glob.glob(os.path.join(_app_dir(), "*", "*", "local_*.json")):
         rec = read_json(f)
         if rec and rec.get("sessionId"):
             out.append(rec)
@@ -415,8 +617,8 @@ def snapshot(hours=24):
                 continue
         sessions.append(session_view(rec, path))
     sessions.sort(key=lambda v: (ORDER.index(v["state"]), -v.pop("_t")))
-    door = door_requests(hours)
-    known.update(read_json(f).get("session_id", "") for f in glob.glob(os.path.join(DOOR, "state", "*.json"))
+    door, hidden_door = _scan_door_requests(hours)
+    known.update(read_json(f).get("session_id", "") for f in glob.glob(os.path.join(_door_dir(), "state", "*.json"))
                  if read_json(f))
     others = []
     for sid, path in index.items():
@@ -438,6 +640,10 @@ def snapshot(hours=24):
                        "last_said": clean(texts[-1][1] if texts else "", 200)})
     others.sort(key=lambda o: -o.pop("_t"))
     counts = {s: sum(1 for v in sessions if v["state"] == s) for s in ORDER}
+    not_shown = {"work_sessions_under_~/wrk": hidden, "archived": archived,
+                 "inactive_for_longer_than_window": older, "more_headless_runs": max(0, len(others) - 20)}
+    if hidden_door:
+        not_shown["work_requests_under_~/wrk"] = hidden_door
     return {
         "as_of": datetime.datetime.now().strftime("%Y-%m-%d %H:%M %Z").strip() or datetime.datetime.now().isoformat(),
         "window_hours": hours,
@@ -445,8 +651,7 @@ def snapshot(hours=24):
         "sessions": sessions,
         "door_requests": door,
         "terminal_and_headless_runs": others[:20],
-        "not_shown": {"work_sessions_under_~/wrk": hidden, "archived": archived,
-                      "inactive_for_longer_than_window": older, "more_headless_runs": max(0, len(others) - 20)},
+        "not_shown": not_shown,
         "states_mean": MEANING,
         "limits": ["Cloud sessions on claude.ai are not on this Mac and are not shown.",
                    "'working' means written to in the last 3 minutes; it cannot tell a long silent command from a "

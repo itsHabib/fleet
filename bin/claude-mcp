@@ -63,18 +63,20 @@ TOOLS = [
      "annotations": RO},
     {"name": "claude_ask", "title": "Give Claude a request",
      "description": "Hand Claude a request through the door. A Claude worker starts on this Mac within seconds "
-                    "(at most two at once; the rest wait in order), under the operator's standing rules: it may read, "
-                    "build, test, commit to a branch, open a pull request and serve a local preview; anything that "
-                    "merges, publishes, deploys, spends, deletes or touches credentials comes back as a yes/no for "
-                    "Operator. A request in one of CC's lanes goes to CC instead. A task 'Claude · ...' appears under "
-                    "Waiting on CC on the Operator + Coordinator board, and the result is posted there. Returns the request "
-                    "id; follow it with claude_door. Write the request as a brief for a colleague who knows nothing "
-                    "of the conversation: what is wanted, where, what done looks like, what not to touch, and "
-                    "the operator's own words if it is his request.",
+                    "(bounded by max_workers in config.json; extra requests wait in queue order), under the operator's "
+                    "standing rules: it may read, build, test, commit to a branch, open a pull request and serve a "
+                    "local preview; anything that merges, publishes, deploys, spends, deletes or touches credentials "
+                    "comes back as a yes/no for Operator. A request in one of CC's lanes goes to CC instead. When a "
+                    "Todoist board is configured, a task 'Claude · ...' appears under Waiting on CC and the result is "
+                    "posted there. Returns the request id; follow it with claude_door. Write the request as a brief "
+                    "for a colleague who knows nothing of the conversation: what is wanted, where, what done looks "
+                    "like, what not to touch, and the operator's own words if it is his request.",
      "inputSchema": {"type": "object", "properties": {
          "request": {"type": "string", "description": "The request, written as a brief."},
+         "from": {"type": "string",
+                  "description": "Caller name recorded on the request (defaults to the connected MCP client name, else 'dot')."},
          "kind": {"type": "string", "enum": ["question", "change", "build", "other"], "default": "other",
-                  "description": "question runs on a faster model; change and build on the strongest."},
+                  "description": "Selects the model configured for that kind in config.json (models.<kind>)."},
          "where": {"type": "string", "description": "The repo or folder the work is in (absolute path)."},
          "task": {"type": "string", "description": "An existing Todoist task id to report on, instead of a new task."},
          "timeout_minutes": {"type": "integer", "minimum": 1, "maximum": 240, "default": 45,
@@ -86,8 +88,21 @@ TOOLS = [
      "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False,
                      "openWorldHint": True}},
 ]
-DOOR_BIN = os.path.join(claude_state.DOOR, "bin", "door")
 TASK_ID = re.compile(r"^[A-Za-z0-9]{6,40}$")
+SENDER_ID = re.compile(r"^[A-Za-z0-9._/@ -]{1,40}$")
+
+
+def _door_bin():
+    door_dir = claude_state._door_dir()
+    cand = os.path.join(door_dir, "bin", "door")
+    if os.path.isfile(cand):
+        return cand
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "door")
+
+
+def _sanitize_sender(raw):
+    cleaned = re.sub(r"[^A-Za-z0-9._/@ -]+", "-", (raw or "").strip()).strip()
+    return cleaned[:40] if cleaned else ""
 
 
 def whole(args, key, low, high, default):
@@ -97,8 +112,8 @@ def whole(args, key, low, high, default):
     return v
 
 
-def ask(args):
-    """Run `door ask --from dot` with the request on standard input; optionally wait for the result."""
+def ask(args, default_sender=""):
+    """Run `door ask --from <sender>` with the request on standard input; optionally wait for the result."""
     request = args.get("request")
     if not isinstance(request, str) or not request.strip():
         raise ValueError("request must be a non-empty string")
@@ -107,7 +122,17 @@ def ask(args):
     kind = args.get("kind", "other")
     if kind not in ("question", "change", "build", "other"):
         raise ValueError("kind must be question, change, build or other")
-    cmd = [sys.executable, DOOR_BIN, "ask", "--from", "dot", "--kind", kind,
+    raw_from = args.get("from")
+    if raw_from is not None and (not isinstance(raw_from, str) or not SENDER_ID.match(raw_from.strip())):
+        raise ValueError("from must be a non-empty identifier up to 40 characters")
+    sender = (
+        (raw_from.strip() if isinstance(raw_from, str) and raw_from.strip() else "")
+        or _sanitize_sender(default_sender)
+        or _sanitize_sender(os.environ.get("CLAUDE_MCP_FROM"))
+        or "dot"
+    )
+    door_dir = claude_state._door_dir()
+    cmd = [sys.executable, _door_bin(), "ask", "--from", sender, "--kind", kind,
            "--timeout", str(whole(args, "timeout_minutes", 1, 240, 45))]
     where, task = args.get("where"), args.get("task")
     if where is not None:
@@ -119,16 +144,17 @@ def ask(args):
             raise ValueError("task must be a Todoist task id")
         cmd += ["--task", task]
     wait = whole(args, "wait_seconds", 0, 50, 0)
-    p = subprocess.run(cmd + ["-"], input=request, capture_output=True, text=True, timeout=60)
+    sub_env = os.environ.copy()
+    sub_env.setdefault("DOOR_ROOT", door_dir)
+    p = subprocess.run(cmd + ["-"], input=request, capture_output=True, text=True, env=sub_env, timeout=60)
     if p.returncode != 0 or not p.stdout.strip():
         return None, (p.stderr or p.stdout or "door ask failed").strip()
     rid = p.stdout.strip().splitlines()[0]
     out = {"id": rid, "state": "started",
-           "next": "A task 'Claude · ...' appears under Waiting on CC within about 15 seconds. "
-                   "Follow the request with claude_door {id}; claude_now shows it too."}
+           "next": "Follow the request with claude_door {id}; claude_now shows it too."}
     end = time.time() + wait
     while True:
-        st = claude_state.read_json(os.path.join(claude_state.DOOR, "state", rid + ".json")) or {}
+        st = claude_state.read_json(os.path.join(door_dir, "state", rid + ".json")) or {}
         out["state"] = st.get("state", out["state"])
         if st.get("state") not in ("queued", "working", None):
             out["result"] = claude_state.door_result(rid)
@@ -140,7 +166,7 @@ def ask(args):
     return out, None
 
 
-def call(name, args):
+def call(name, args, mcp_state=None):
     if name == "claude_now":
         hours = args.get("hours", 24)
         if not isinstance(hours, int) or isinstance(hours, bool) or not 1 <= hours <= 336:
@@ -161,7 +187,8 @@ def call(name, args):
             return {"id": rid, "result": claude_state.door_result(rid.strip())}
         return {"requests": claude_state.door_requests(hours=48)}
     if name == "claude_ask":
-        out, refusal = ask(args)
+        default_sender = ((mcp_state or {}).get("client") or "").strip()
+        out, refusal = ask(args, default_sender=default_sender)
         if refusal:
             raise RuntimeError("The door did not take the request: " + refusal)
         return out
@@ -188,6 +215,10 @@ def handle(msg, state):
     is_note = "id" not in msg
     if method == "initialize":
         asked = params.get("protocolVersion")
+        client_info = params.get("clientInfo") if isinstance(params.get("clientInfo"), dict) else {}
+        client_name = _sanitize_sender(str(client_info.get("name") or ""))
+        if client_name:
+            state["client"] = client_name
         state["ready"] = True
         reply(msg_id, {"protocolVersion": asked if asked in SUPPORTED else SUPPORTED[0],
                        "capabilities": {"tools": {"listChanged": False}},
@@ -211,7 +242,7 @@ def handle(msg, state):
             reply(msg_id, error={"code": -32602, "message": "arguments must be an object"})
             return
         try:
-            data = call(name, args)
+            data = call(name, args, mcp_state=state)
             reply(msg_id, {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=1)}],
                            "structuredContent": data, "isError": False})
         except ValueError as e:

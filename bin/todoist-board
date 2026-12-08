@@ -35,7 +35,7 @@ BIN_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(BIN_DIR)
 sys.path.insert(0, BIN_DIR)
 try:
-    from claude_state import SECRET  # noqa: E402
+    from claude_state import SECRET, build_worker_env, resolve_cli_bin  # noqa: E402
 except Exception:
     SECRET = re.compile(
         r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)"
@@ -45,14 +45,26 @@ except Exception:
         r"|AKIA[0-9A-Z]{16}|[Bb]earer\s+[A-Za-z0-9._\-]{16,}|eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}",
         re.S,
     )
+    build_worker_env = None
+    resolve_cli_bin = None
 
 HOME = os.path.expanduser("~")
-ENV = {
-    "HOME": HOME,
-    "USER": os.environ.get("USER", "operator"),
-    "LANG": "en_US.UTF-8",
-    "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
-}
+
+
+def worker_env() -> dict[str, str]:
+    extra = ()
+    try:
+        extra = tuple(cfg().get("extra_path") or ())
+    except Exception:
+        pass
+    if build_worker_env is not None:
+        return build_worker_env(home=HOME, extra_dirs=extra)
+    return {
+        "HOME": HOME,
+        "USER": os.environ.get("USER", "operator"),
+        "LANG": "en_US.UTF-8",
+        "PATH": f"{os.path.join(HOME, '.local', 'bin')}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+    }
 TODOIST_PREFIX = "mcp__claude_ai_Todoist__"
 STATE_LABELS = ("dot_working", "claude_working", "needs_human", "blocked", "ready_to_test")
 WORKING_LABELS = {"dot_working", "claude_working"}
@@ -67,6 +79,16 @@ CLAIM_LABEL_MAP = {
 
 def redact(text: str | None) -> str:
     return SECRET.sub("[hidden]", str(text or ""))
+
+
+def _scrub_json_value(val):
+    if isinstance(val, str):
+        return redact(val)
+    if isinstance(val, list):
+        return [_scrub_json_value(x) for x in val]
+    if isinstance(val, dict):
+        return {k: _scrub_json_value(v) for k, v in val.items()}
+    return val
 
 
 def cfg() -> dict:
@@ -84,13 +106,24 @@ def local_ts(ts: float | None = None, fmt: str = "%b %d %Y at %H:%M") -> str:
     return datetime.datetime.fromtimestamp(ts if ts is not None else time.time()).strftime(fmt)
 
 
-def claude_bin() -> str:
-    return os.environ.get("TODOIST_BOARD_CLAUDE") or "claude"
+def claude_bin(env: dict[str, str] | None = None) -> str | None:
+    override = os.environ.get("TODOIST_BOARD_CLAUDE")
+    try:
+        override = override or cfg().get("claude_bin")
+    except Exception:
+        pass
+    if resolve_cli_bin is not None:
+        return resolve_cli_bin("claude", override=override, env=env or worker_env())
+    return override or "claude"
 
 
 def clerk_write(calls: list[tuple[str, dict]], want_id: bool = False) -> tuple[bool, str | None, str]:
     """Execute fixed Todoist write tool calls via headless haiku clerk."""
     c = cfg()
+    w_env = worker_env()
+    c_bin = claude_bin(w_env)
+    if not c_bin:
+        return False, None, f"claude CLI not found in worker PATH ({w_env.get('PATH', '')})"
     tools = sorted({TODOIST_PREFIX + name for name, _ in calls})
     lines = [
         "You are a clerk. Make exactly these tool calls, in order, with exactly these inputs. "
@@ -107,7 +140,7 @@ def clerk_write(calls: list[tuple[str, dict]], want_id: bool = False) -> tuple[b
         + ". If a call fails, print CLERK_FAIL and the error."
     )
     cmd = [
-        claude_bin(),
+        c_bin,
         "-p",
         "--model",
         c.get("clerk_model", "haiku"),
@@ -123,12 +156,14 @@ def clerk_write(calls: list[tuple[str, dict]], want_id: bool = False) -> tuple[b
                 input="\n\n".join(lines),
                 capture_output=True,
                 text=True,
-                env=ENV,
+                env=w_env,
                 cwd=ROOT,
                 timeout=180,
             )
         except subprocess.TimeoutExpired:
             continue
+        except OSError as e:
+            return False, None, redact(str(e))
         out = redact((p.stdout or "") + (("\n" + p.stderr) if p.stderr else ""))
         last_out = out
         if "CLERK_OK" in (p.stdout or ""):
@@ -142,6 +177,10 @@ def clerk_write(calls: list[tuple[str, dict]], want_id: bool = False) -> tuple[b
 def clerk_query(calls: list[tuple[str, dict]], instruction: str) -> tuple[bool, object, str]:
     """Execute read-only Todoist MCP tool calls and parse JSON between CLERK_JSON markers."""
     c = cfg()
+    w_env = worker_env()
+    c_bin = claude_bin(w_env)
+    if not c_bin:
+        return False, None, f"claude CLI not found in worker PATH ({w_env.get('PATH', '')})"
     tools = sorted({TODOIST_PREFIX + name for name, _ in calls})
     lines = [
         "You are a read-only Todoist query clerk. Make the specified tool calls and output ONLY "
@@ -155,7 +194,7 @@ def clerk_query(calls: list[tuple[str, dict]], instruction: str) -> tuple[bool, 
         )
     lines.append(instruction)
     cmd = [
-        claude_bin(),
+        c_bin,
         "-p",
         "--model",
         c.get("clerk_model", "haiku"),
@@ -171,19 +210,21 @@ def clerk_query(calls: list[tuple[str, dict]], instruction: str) -> tuple[bool, 
                 input="\n\n".join(lines),
                 capture_output=True,
                 text=True,
-                env=ENV,
+                env=w_env,
                 cwd=ROOT,
                 timeout=180,
             )
         except subprocess.TimeoutExpired:
             continue
+        except OSError as e:
+            return False, None, redact(str(e))
         raw_stdout = p.stdout or ""
         out = redact(raw_stdout + (("\n" + p.stderr) if p.stderr else ""))
         last_out = out
         m = re.search(r"CLERK_JSON_BEGIN\s*(.*?)\s*CLERK_JSON_END", raw_stdout, re.S)
         if m:
             try:
-                return True, json.loads(m.group(1)), out
+                return True, _scrub_json_value(json.loads(m.group(1))), out
             except json.JSONDecodeError as e:
                 last_out = f"CLERK_FAIL invalid JSON from clerk: {e}\n{out}"
                 break

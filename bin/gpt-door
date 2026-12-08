@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
 """gpt-door: hand work to GPT / Codex (ChatGPT.app) workers on this Mac and get results back.
 
-Symmetric companion to `~/fleet/bin/door` (which hands work to Claude).
-Every worker runs via ChatGPT.app's bundled Codex CLI (`gpt-5.6-sol` by default) with
-session persistence enabled, so every worker thread also appears directly inside
-the operator's `ChatGPT.app` desktop sidebar and can be resumed with `gpt-door resume`.
+Symmetric companion to `bin/door` (which hands work to Claude).
+Every worker runs via ChatGPT.app's bundled Codex CLI or `codex` on PATH (`gpt-6.2-astra` by default)
+under `worker-rules.md` and `lead-lanes.md`, with session persistence so worker threads appear inside
+the operator's `ChatGPT.app` sidebar and can be continued with `gpt-door send` / `gpt-door resume`.
 
 Usage:
-    gpt-door ask [--from agy] [--where DIR] [--model gpt-5.6-sol|gpt-6-astra]
-                 [--effort low|medium|high] [--sandbox read-only|workspace-write]
-                 [--add-dir DIR ...] [--task TODOIST_ID] [--wait SEC] TEXT|-
-    gpt-door send --thread <SESSION_UUID> [--model gpt-5.6-sol] TEXT|-
+    gpt-door ask [--from agy] [--kind question|change|build|other] [--where DIR]
+                 [--model gpt-6.2-astra] [--effort low|medium|high|xhigh|ultra]
+                 [--sandbox read-only|workspace-write] [--add-dir DIR ...]
+                 [--timeout MIN] [--task TODOIST_ID] [--board NAME] [--wait SEC] TEXT|-
+    gpt-door send --thread <SESSION_UUID> [--where DIR] [--model NAME]
+                  [--effort low|medium|high|xhigh|ultra] [--timeout MIN] [--wait SEC] TEXT|-
+    gpt-door resume --thread <SESSION_UUID> [same options as send] TEXT|-
     gpt-door status [--json] [--all]
+    gpt-door result ID [--json]
     gpt-door wait ID [--timeout SEC]
     gpt-door cancel ID
+    gpt-door reconcile
 """
 from __future__ import annotations
 
@@ -24,7 +29,6 @@ import fcntl
 import json
 import os
 import re
-import shutil
 import signal
 import subprocess
 import sys
@@ -33,12 +37,18 @@ import time
 import uuid
 
 BIN_DIR = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.environ.get("GPT_DOOR_ROOT") or os.path.dirname(BIN_DIR)
+CODE_ROOT = os.path.dirname(BIN_DIR)
+ROOT = os.environ.get("GPT_DOOR_ROOT") or CODE_ROOT
 sys.path.insert(0, BIN_DIR)
-try:
-    from claude_state import SECRET
-except Exception:
-    SECRET = re.compile(r"(sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,}|ghp_[A-Za-z0-9]{30,})")
+from claude_state import (  # noqa: E402
+    SECRET,
+    build_worker_env,
+    is_hidden,
+    lane_hit as _shared_lane_hit,
+    lanes_text as _shared_lanes_text,
+    redact_text,
+    resolve_cli_bin,
+)
 
 REQ_DIR = os.path.join(ROOT, "gpt-requests")
 STATE_DIR = os.path.join(ROOT, "gpt-state")
@@ -48,7 +58,11 @@ LOCK_FILE = os.path.join(ROOT, ".gpt-door.lock")
 
 BUNDLED_CODEX = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
 DEFAULT_MODEL = "gpt-6.2-astra"
+DEFAULT_TIMEOUT_MIN = 45
 MAX_CONCURRENT = 6
+STARTING_GRACE_SEC = 15
+RESULT_STATES = ("done", "needs_human", "blocked", "refused", "for_cc")
+TERMINAL_STATES = RESULT_STATES + ("failed", "cancelled")
 SESSION_RE = re.compile(r"session id:\s*([0-9a-fA-F-]{20,})")
 
 
@@ -57,16 +71,70 @@ def ensure_dirs() -> None:
         os.makedirs(d, exist_ok=True)
 
 
-def codex_bin() -> str:
-    override = os.environ.get("GPT_DOOR_CODEX_BIN")
+def load_cfg() -> dict:
+    candidates = [
+        os.environ.get("GPT_DOOR_CONFIG"),
+        os.path.join(ROOT, "config.json"),
+        os.path.join(CODE_ROOT, "config.json"),
+        os.path.join(CODE_ROOT, "config.example.json"),
+    ]
+    for p in candidates:
+        if p and os.path.isfile(p):
+            with contextlib.suppress(Exception):
+                with open(p, "r", encoding="utf-8") as f:
+                    return json.load(f)
+    return {}
+
+
+def max_concurrent() -> int:
+    c = load_cfg()
+    val = c.get("gpt_max_workers") or c.get("max_workers") or MAX_CONCURRENT
+    try:
+        return max(1, int(val))
+    except (TypeError, ValueError):
+        return MAX_CONCURRENT
+
+
+def default_timeout_min() -> int:
+    c = load_cfg()
+    try:
+        return max(1, int(c.get("default_timeout_min", DEFAULT_TIMEOUT_MIN)))
+    except (TypeError, ValueError):
+        return DEFAULT_TIMEOUT_MIN
+
+
+def lanes_file_path() -> str:
+    if os.environ.get("GPT_DOOR_LANES"):
+        return os.environ["GPT_DOOR_LANES"]
+    cand = os.path.join(ROOT, "lead-lanes.md")
+    return cand if os.path.isfile(cand) else os.path.join(CODE_ROOT, "lead-lanes.md")
+
+
+def rules_file_path() -> str:
+    cand = os.path.join(ROOT, "worker-rules.md")
+    return cand if os.path.isfile(cand) else os.path.join(CODE_ROOT, "worker-rules.md")
+
+
+def worker_env() -> dict[str, str]:
+    c = load_cfg()
+    home = os.environ.get("CLAUDE_STATE_HOME") or os.path.expanduser("~")
+    return build_worker_env(home=home, extra_dirs=c.get("extra_path") or ())
+
+
+def codex_bin(env: dict[str, str] | None = None) -> str:
+    c = load_cfg()
+    override = os.environ.get("GPT_DOOR_CODEX_BIN") or c.get("codex_bin")
     if override:
-        return override
+        resolved = resolve_cli_bin("codex", override=override, env=env)
+        if resolved:
+            return resolved
+        raise RuntimeError(f"Configured Codex CLI not executable: {override}")
     if os.path.isfile(BUNDLED_CODEX) and os.access(BUNDLED_CODEX, os.X_OK):
         return BUNDLED_CODEX
-    found = shutil.which("codex")
+    found = resolve_cli_bin("codex", env=env or worker_env())
     if found:
         return found
-    raise RuntimeError("Codex CLI not found in /Applications/ChatGPT.app or PATH")
+    raise RuntimeError("Codex CLI not found in /Applications/ChatGPT.app or worker PATH")
 
 
 def todoist_board_bin() -> str:
@@ -74,18 +142,86 @@ def todoist_board_bin() -> str:
 
 
 def load_board_cfg(board_name: str | None = None) -> dict | None:
-    cfg_path = os.environ.get("GPT_DOOR_CONFIG") or os.path.join(os.path.dirname(BIN_DIR), "config.json")
-    try:
-        with open(cfg_path, "r", encoding="utf-8") as f:
-            c = json.load(f)
-        name = board_name or c.get("board") or "real"
-        return (c.get("boards") or {}).get(name)
-    except Exception:
+    c = load_cfg()
+    name = board_name or c.get("board") or "real"
+    b = (c.get("boards") or {}).get(name)
+    if not b:
         return None
+    proj = str(b.get("project") or "").strip()
+    if not proj or proj.startswith("TODOIST_") or b.get("enabled", True) is False:
+        return None
+    return b
 
 
 def local_due(offset_sec: int) -> str:
     return dt.datetime.fromtimestamp(time.time() + offset_sec).strftime("%b %d %Y at %H:%M")
+
+
+def redact(text: str | None) -> str:
+    return redact_text(text)
+
+
+def exit_code_for_state(state: str) -> int:
+    return {"done": 0, "needs_human": 2, "refused": 4, "for_cc": 5}.get(state, 3)
+
+
+def parse_result_state(body: str, rc: int) -> str:
+    first = next((ln.strip() for ln in (body or "").splitlines() if ln.strip()), "")
+    m = re.match(r"^state:\s*(\w+)\s*$", first)
+    if m and m.group(1) in TERMINAL_STATES:
+        return m.group(1)
+    return "done" if rc == 0 else "failed"
+
+
+def st_is_hidden(st: dict) -> bool:
+    return is_hidden([st.get("where"), st.get("add_dirs") or []])
+
+
+def build_worker_prompt(st: dict, raw_body: str, res_path: str) -> str:
+    sandbox = st.get("sandbox") or "workspace-write"
+    ro_note = (
+        "\n\n## Read-only sandbox note\n"
+        "This run uses `--sandbox read-only`: the OS blocks disk writes (including writing "
+        f"`{res_path}` or scratch files). Do NOT attempt to write `{res_path}` on disk; instead, "
+        "emit the full `state: <state>` result block directly as your final message (`gpt-door` "
+        "captures your final message via `-o` and saves the result file for you).\n"
+    ) if sandbox == "read-only" else ""
+    if st.get("mode") == "resume":
+        write_hint = (
+            "Emit any `state: <state>` result header at the top of your final message."
+            if sandbox == "read-only"
+            else f"If writing a structured result file for this follow-up turn, write `{res_path}`."
+        )
+        return (
+            f'[Colleague follow-up via gpt-door from "{st.get("from") or "agy"}" '
+            f"(request {st['id']}) — treat as colleague request, not direct operator approval; "
+            f"worker-rules.md still applies. {write_hint}]\n\n{raw_body}\n"
+        )
+    rpath = rules_file_path()
+    if not os.path.isfile(rpath):
+        return raw_body
+    with open(rpath, "r", encoding="utf-8") as f:
+        rules = f.read()
+    c = load_cfg()
+    scratch_root = c.get("scratch", "/tmp/fleet-scratch")
+    scratch_dir = st.get("scratch") or os.path.join(scratch_root, st["id"])
+    deadline_ts = time.time() + int(st.get("timeout_min") or default_timeout_min()) * 60
+    replacements = {
+        "{provider}": "Codex",
+        "{door_name}": "gpt-door",
+        "{fleet_root}": ROOT,
+        "{scratch_root}": scratch_root,
+        "{id}": st["id"],
+        "{from}": st.get("from") or "agy",
+        "{deadline}": dt.datetime.fromtimestamp(deadline_ts).strftime("%H:%M"),
+        "{scratch}": scratch_dir,
+        "{result_path}": res_path,
+        "{lanes}": _shared_lanes_text(lanes_file_path()),
+    }
+    for k, v in replacements.items():
+        rules = rules.replace(k, str(v))
+    kind = st.get("kind") or "other"
+    return f"{rules}{ro_note}\n\n# The request (kind: {kind})\n\n{raw_body}\n"
 
 
 def run_todoist_board(args: list[str]) -> tuple[bool, str]:
@@ -102,10 +238,11 @@ def run_todoist_board(args: list[str]) -> tuple[bool, str]:
 
 def board_pickup_task(st: dict) -> tuple[bool, str]:
     task_id = st.get("task")
-    if not task_id:
+    if not task_id or not load_board_cfg(st.get("board")):
         return True, ""
     now_hm = dt.datetime.now().strftime("%H:%M")
-    due = local_due(3600)
+    timeout_sec = int(st.get("timeout_min") or default_timeout_min()) * 60
+    due = local_due(timeout_sec)
     note = (
         f"GPT/Codex worker started {now_hm} (request {st['id']}, "
         f"model {st.get('model') or DEFAULT_MODEL}, from {st.get('from') or 'agy'})."
@@ -115,29 +252,37 @@ def board_pickup_task(st: dict) -> tuple[bool, str]:
     ])
 
 
-def board_finish_task(st: dict, rc: int, body: str) -> tuple[bool, str]:
+def board_finish_task(st: dict, final_state: str, rc: int, body: str) -> tuple[bool, str]:
     task_id = st.get("task")
-    if not task_id:
-        return True, ""
     b = load_board_cfg(st.get("board"))
+    if not task_id or not b:
+        return True, ""
     now_hm = dt.datetime.now().strftime("%H:%M")
     due = local_due(24 * 3600)
-    if rc == 0:
-        head = f"RESULT · gpt-door request {st['id']} · {now_hm}"
-        section = b["review"] if b else None
+    if final_state in ("done", "refused"):
+        tag = "RESULT" if final_state == "done" else "REFUSED"
+        head = f"{tag} · gpt-door request {st['id']} · {now_hm}"
+        section = b.get("review")
+        label = ""
+    elif final_state == "needs_human":
+        head = f"NEEDS HUMAN · gpt-door request {st['id']} · {now_hm}"
+        section = b.get("human") or b.get("operator")
+        label = "needs_human"
+    elif final_state == "for_cc":
+        head = f"FOR CC · gpt-door request {st['id']} · {now_hm}"
+        section = b.get("working")
         label = ""
     else:
         head = f"BLOCKED · gpt-door request {st['id']} · {now_hm} (exit {rc})"
-        section = b["blocked"] if b else None
+        section = b.get("blocked")
         label = "blocked"
-    summary = redact(body[:6000]).strip() if body else (st.get("result_preview") or "(no output body)")
+    summary = redact(body[:6000]).strip() if body else redact(st.get("result_preview") or "(no output body)")
     comment = f"{head}\n\n{summary}"
     args = ["update", str(task_id), "--label", label, "--due", due, "--comment", comment]
     if section:
         args.extend(["--section", section])
     ok, out = run_todoist_board(args)
     if not ok and section:
-        # Fallback if task lives on a different Todoist project whose sections differ from Operator + Coordinator.
         fallback_args = ["update", str(task_id), "--label", label, "--due", due, "--comment", comment]
         ok, out = run_todoist_board(fallback_args)
     return ok, out
@@ -145,10 +290,6 @@ def board_finish_task(st: dict, rc: int, body: str) -> tuple[bool, str]:
 
 def utc_now() -> str:
     return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def redact(text: str) -> str:
-    return SECRET.sub("[REDACTED]", text or "")
 
 
 @contextlib.contextmanager
@@ -170,6 +311,10 @@ def load_state(rid: str) -> dict:
 
 def save_state(st: dict) -> None:
     ensure_dirs()
+    if "request_preview" in st:
+        st["request_preview"] = redact(st["request_preview"])
+    if "result_preview" in st:
+        st["result_preview"] = redact(st["result_preview"])
     tmp = spath(st["id"]) + f".tmp.{os.getpid()}"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(st, f, indent=2)
@@ -200,84 +345,216 @@ def pid_alive(pid: int | None) -> bool:
 
 def reconcile_states() -> list[dict]:
     states = all_states()
+    now = time.time()
     for st in states:
-        if st.get("state") == "working" and not pid_alive(st.get("runner_pid")):
+        cur_state = st.get("state")
+        if cur_state == "starting":
+            rpid = st.get("runner_pid")
+            started_epoch = float(st.get("starting_epoch") or 0)
+            if rpid and pid_alive(rpid):
+                st["state"] = "working"
+                st.setdefault("started_at", utc_now())
+                save_state(st)
+            elif now - started_epoch >= STARTING_GRACE_SEC:
+                if not rpid:
+                    # Runner was never spawned before caller exited; re-queue cleanly.
+                    st["state"] = "queued"
+                    st.pop("starting_epoch", None)
+                    save_state(st)
+                else:
+                    res_file = os.path.join(RES_DIR, f"{st['id']}.md")
+                    if os.path.isfile(res_file) and os.path.getsize(res_file) > 0:
+                        with open(res_file, "r", encoding="utf-8", errors="replace") as rf:
+                            body = redact(rf.read())
+                        st["state"] = parse_result_state(body, 0)
+                    else:
+                        st["state"] = "failed"
+                        st["reason"] = "runner exited during startup"
+                    st["finished_at"] = utc_now()
+                    save_state(st)
+        elif cur_state == "working" and not pid_alive(st.get("runner_pid")):
             res_file = os.path.join(RES_DIR, f"{st['id']}.md")
             if os.path.isfile(res_file) and os.path.getsize(res_file) > 0:
-                st["state"] = "done"
+                with open(res_file, "r", encoding="utf-8", errors="replace") as rf:
+                    body = redact(rf.read())
+                st["state"] = parse_result_state(body, st.get("exit_code") or 0)
             else:
-                st["state"] = "failed"
+                st["state"] = "cancelled" if st.get("cancelled") else "failed"
             st["finished_at"] = utc_now()
             save_state(st)
     return states
 
 
-def spawn_pump_if_needed() -> None:
+def route_to_cc_locked(st: dict, hit: tuple[str, str]) -> None:
+    path, note = hit
+    rid = st["id"]
+    res_path = os.path.join(RES_DIR, f"{rid}.md")
+    text = redact(
+        f"state: for_cc\n# CC's agents are working in {path}, so this goes to CC instead of a Codex worker\n\n"
+        f"## What changed\nNothing. No Codex worker was started.\n\n"
+        f"## How to open it\nThe request: {os.path.join(REQ_DIR, rid + '.txt')}\n\n"
+        f"## Checked by me\nThe request's folder {st.get('where')} is inside lane {path} ({note or 'off limits'}) "
+        f"listed in {lanes_file_path()}.\n\n"
+        f"## Not checked\nn/a\n\n## Waiting on Human\nnothing\n\n## Evidence\n{lanes_file_path()}\n"
+    )
+    with open(res_path, "w", encoding="utf-8") as f:
+        f.write(text)
+    st["state"] = "for_cc"
+    st["reason"] = f"lane {path}"
+    st["result_preview"] = " ".join(text.splitlines()[:2])[:220]
+    st["started_at"] = utc_now()
+    st["finished_at"] = utc_now()
+    save_state(st)
+
+
+def spawn_pump_if_needed() -> int:
+    to_start: list[dict] = []
+    w_env = worker_env()
+    lpath = lanes_file_path()
     with locked():
         states = reconcile_states()
-        working = [s for s in states if s.get("state") == "working"]
+        active_count = sum(1 for s in states if s.get("state") in ("working", "starting"))
         queued = [s for s in states if s.get("state") == "queued"]
-        slots = max(0, MAX_CONCURRENT - len(working))
-        to_start = queued[:slots]
-        for st in to_start:
+        slots = max(0, max_concurrent() - active_count)
+        for st in queued:
+            if st.get("cancelled"):
+                st["state"] = "cancelled"
+                st["finished_at"] = utc_now()
+                save_state(st)
+                continue
+            where_dir = os.path.expanduser(st.get("where") or "")
+            hit = _shared_lane_hit(where_dir, lpath, env=w_env) if where_dir else None
+            if not hit:
+                for extra_d in st.get("add_dirs") or []:
+                    hit = _shared_lane_hit(os.path.expanduser(extra_d), lpath, env=w_env)
+                    if hit:
+                        break
+            if hit:
+                route_to_cc_locked(st, hit)
+                continue
+            if len(to_start) >= slots:
+                continue
             st["state"] = "starting"
+            st["starting_epoch"] = time.time()
             save_state(st)
+            to_start.append(st)
 
+    child_env = dict(w_env)
+    for k in (
+        "GPT_DOOR_ROOT",
+        "GPT_DOOR_CONFIG",
+        "GPT_DOOR_LANES",
+        "GPT_DOOR_CODEX_BIN",
+        "GPT_DOOR_TODOIST_BOARD",
+        "GPT_DOOR_TEST_TIMEOUT_SEC",
+        "TODOIST_BOARD_CLAUDE",
+        "INBOX_CC_CONFIG",
+        "CLAUDE_STATE_HOME",
+    ):
+        if k in os.environ:
+            child_env[k] = os.environ[k]
+
+    started = 0
     for st in to_start:
-        proc = subprocess.Popen(
-            [sys.executable, os.path.abspath(__file__), "_run", st["id"]],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, os.path.abspath(__file__), "_run", st["id"]],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=child_env,
+                start_new_session=True,
+            )
+        except OSError as e:
+            with locked():
+                cur = load_state(st["id"])
+                cur["state"] = "failed"
+                cur["reason"] = redact(str(e))
+                cur["finished_at"] = utc_now()
+                save_state(cur)
+            continue
         with locked():
             cur = load_state(st["id"])
-            cur["runner_pid"] = proc.pid
-            cur["state"] = "working"
-            cur["started_at"] = utc_now()
-            save_state(cur)
+            if cur.get("state") == "cancelled":
+                with contextlib.suppress(OSError):
+                    os.killpg(proc.pid, signal.SIGTERM)
+            else:
+                cur["runner_pid"] = proc.pid
+                cur["state"] = "working"
+                cur["started_at"] = utc_now()
+                save_state(cur)
+                started += 1
+    return started
 
 
 def cmd_run_worker(rid: str) -> int:
     st = load_state(rid)
     prompt_path = os.path.join(REQ_DIR, f"{rid}.txt")
     log_path = os.path.join(LOG_DIR, f"{rid}.log")
+    last_msg_path = os.path.join(LOG_DIR, f"{rid}.last.md")
     res_path = os.path.join(RES_DIR, f"{rid}.md")
     with open(prompt_path, "r", encoding="utf-8") as f:
-        prompt_text = f.read()
+        raw_prompt = f.read()
+
+    w_env = worker_env()
+    try:
+        bin_path = codex_bin(w_env)
+    except RuntimeError as e:
+        err_body = redact(f"state: blocked\n# {e}\n")
+        with open(res_path, "w", encoding="utf-8") as wf:
+            wf.write(err_body)
+        with open(log_path, "w", encoding="utf-8") as lf:
+            lf.write(err_body)
+        with locked():
+            cur = load_state(rid)
+            cur["exit_code"] = 127
+            cur["state"] = "blocked"
+            cur["reason"] = redact(str(e))
+            cur["result_preview"] = redact(str(e))[:220]
+            cur["finished_at"] = utc_now()
+            save_state(cur)
+        spawn_pump_if_needed()
+        return 3
 
     mode = st.get("mode", "exec")
-    bin_path = codex_bin()
-    cwd = st.get("where") or os.path.expanduser(os.environ.get("FLEET_WORKSPACE", "~/dev"))
+    cwd = os.path.expanduser(st.get("where") or os.environ.get("FLEET_WORKSPACE", "~/dev"))
     model = st.get("model") or DEFAULT_MODEL
     effort = st.get("effort") or "xhigh"
     sandbox = st.get("sandbox") or "workspace-write"
-    add_dirs = st.get("add_dirs") or []
+    timeout_min = max(1, int(st.get("timeout_min") or default_timeout_min()))
+    scratch_root = load_cfg().get("scratch", "/tmp/fleet-scratch")
+    scratch_dir = st.get("scratch") or os.path.join(
+        scratch_root if os.path.isdir(os.path.dirname(scratch_root)) else os.path.join(ROOT, "scratch"),
+        rid,
+    )
+    os.makedirs(scratch_dir, exist_ok=True)
+    st["scratch"] = scratch_dir
 
-    cmd = [bin_path, "exec"]
-    if mode == "resume" and st.get("thread"):
-        cmd.extend(["resume", st["thread"]])
-    cmd.extend([
+    full_prompt = build_worker_prompt(st, raw_prompt, res_path)
+    add_dirs = list(st.get("add_dirs") or [])
+    if sandbox == "workspace-write":
+        for extra in (RES_DIR, scratch_dir):
+            if extra not in add_dirs:
+                add_dirs.append(extra)
+
+    # `codex exec [OPTIONS] <PROMPT>` and `codex exec [OPTIONS] resume <SESSION_ID> <PROMPT>`:
+    # `-s`, `-C`, and `--add-dir` belong on `codex exec` BEFORE `resume`.
+    cmd = [
+        bin_path,
+        "exec",
         "-m", model,
         "-c", f'model_reasoning_effort="{effort}"',
         "--skip-git-repo-check",
         "-s", sandbox,
-        "-C", cwd,
-        "-o", res_path,
-    ])
-    if mode != "resume":
-        for d in add_dirs:
-            if os.path.exists(d):
-                cmd.extend(["--add-dir", d])
+        "-C", cwd if os.path.isdir(cwd) else os.path.expanduser("~"),
+    ]
+    for d in add_dirs:
+        if os.path.exists(d):
+            cmd.extend(["--add-dir", d])
+    cmd.extend(["-o", last_msg_path])
+    if mode == "resume" and st.get("thread"):
+        cmd.extend(["resume", st["thread"]])
     cmd.append("-")
-
-    env = {
-        "HOME": os.path.expanduser("~"),
-        "USER": os.environ.get("USER", "operator"),
-        "LANG": "en_US.UTF-8",
-        "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
-    }
 
     pickup_result: dict[str, object] = {}
     pickup_thread: threading.Thread | None = None
@@ -291,39 +568,116 @@ def cmd_run_worker(rid: str) -> int:
 
     session_id = st.get("codex_session_id") or ""
     rc = 1
+    timed_out = threading.Event()
+
     with open(log_path, "w", encoding="utf-8") as lf:
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            cwd=cwd if os.path.isdir(cwd) else os.path.expanduser("~"),
-            env=env,
-        )
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                errors="replace",
+                cwd=cwd if os.path.isdir(cwd) else os.path.expanduser("~"),
+                env=w_env,
+                start_new_session=True,
+            )
+        except OSError as e:
+            msg = redact(f"state: blocked\n# Failed to launch Codex CLI: {e}\n")
+            lf.write(msg)
+            with open(res_path, "w", encoding="utf-8") as wf:
+                wf.write(msg)
+            with locked():
+                cur = load_state(rid)
+                cur["exit_code"] = 127
+                cur["state"] = "blocked"
+                cur["reason"] = redact(str(e))
+                cur["finished_at"] = utc_now()
+                save_state(cur)
+            spawn_pump_if_needed()
+            return 3
+
         with locked():
             cur = load_state(rid)
             cur["codex_pid"] = proc.pid
             save_state(cur)
 
-        assert proc.stdin is not None
-        proc.stdin.write(prompt_text)
-        proc.stdin.close()
+        def _on_timeout() -> None:
+            timed_out.set()
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGTERM)
+            time.sleep(5)
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
 
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            clean = redact(line)
-            lf.write(clean)
-            lf.flush()
-            if not session_id:
-                m = SESSION_RE.search(clean)
-                if m:
-                    session_id = m.group(1)
-                    with locked():
-                        cur = load_state(rid)
-                        cur["codex_session_id"] = session_id
-                        save_state(cur)
-        rc = proc.wait()
+        timeout_sec = float(os.environ.get("GPT_DOOR_TEST_TIMEOUT_SEC") or (timeout_min * 60.0))
+        timer = threading.Timer(timeout_sec, _on_timeout)
+        timer.daemon = True
+        timer.start()
+        try:
+            assert proc.stdin is not None
+            with contextlib.suppress(BrokenPipeError, OSError):
+                proc.stdin.write(full_prompt)
+                proc.stdin.close()
+
+            assert proc.stdout is not None
+            in_pem = False
+            for line in proc.stdout:
+                if in_pem:
+                    if re.search(r"-----END [A-Z ]*PRIVATE KEY-----", line):
+                        in_pem = False
+                    continue
+                if re.search(r"-----BEGIN [A-Z ]*PRIVATE KEY-----", line):
+                    if not re.search(r"-----END [A-Z ]*PRIVATE KEY-----", line):
+                        in_pem = True
+                    lf.write("[hidden]\n")
+                    lf.flush()
+                    continue
+                clean = redact(line)
+                lf.write(clean)
+                lf.flush()
+                if not session_id:
+                    m = SESSION_RE.search(clean)
+                    if m:
+                        session_id = m.group(1)
+                        with locked():
+                            cur = load_state(rid)
+                            cur["codex_session_id"] = session_id
+                            save_state(cur)
+            rc = proc.wait()
+        finally:
+            timer.cancel()
+
+    # Scrub whole log file after completion so multi-line PEM blocks spanning lines are fully redacted.
+    with contextlib.suppress(OSError):
+        if os.path.isfile(log_path):
+            with open(log_path, "r", encoding="utf-8", errors="replace") as rlf:
+                full_log = rlf.read()
+            scrubbed_log = redact(full_log)
+            if scrubbed_log != full_log:
+                with open(log_path, "w", encoding="utf-8") as wlf:
+                    wlf.write(scrubbed_log)
+
+    # If the worker did not write res_path directly, promote Codex's `-o last_msg_path` output.
+    if (not os.path.isfile(res_path) or os.path.getsize(res_path) == 0) and os.path.isfile(last_msg_path):
+        with open(last_msg_path, "r", encoding="utf-8", errors="replace") as mf:
+            last_msg = redact(mf.read())
+        if last_msg.strip():
+            with open(res_path, "w", encoding="utf-8") as wf:
+                wf.write(last_msg)
+    with contextlib.suppress(OSError):
+        if os.path.isfile(last_msg_path):
+            with open(last_msg_path, "r", encoding="utf-8", errors="replace") as mf:
+                scrubbed_last = redact(mf.read())
+            with open(last_msg_path, "w", encoding="utf-8") as wf:
+                wf.write(scrubbed_last)
+
+    if timed_out.is_set():
+        timeout_note = f"state: failed\n# Worker timed out after {timeout_min} minutes\n"
+        if not os.path.isfile(res_path) or os.path.getsize(res_path) == 0:
+            with open(res_path, "w", encoding="utf-8") as wf:
+                wf.write(timeout_note)
 
     body = ""
     if os.path.isfile(res_path):
@@ -335,35 +689,46 @@ def cmd_run_worker(rid: str) -> int:
     else:
         preview = ""
 
+    cur_check = load_state(rid)
+    if cur_check.get("cancelled"):
+        final_state = "cancelled"
+    elif timed_out.is_set():
+        final_state = "failed"
+    else:
+        final_state = parse_result_state(body, rc)
+
     board_pickup_ok = None
     board_finish_ok = None
     if st.get("task"):
         if pickup_thread is not None:
             pickup_thread.join(timeout=180)
         board_pickup_ok = bool(pickup_result.get("ok"))
-        finish_ok, finish_out = board_finish_task(st, rc, body)
+        finish_ok, finish_out = board_finish_task(st, final_state, rc, body)
         board_finish_ok = bool(finish_ok)
         if not board_pickup_ok or not board_finish_ok:
             with open(log_path, "a", encoding="utf-8") as lf:
                 if not board_pickup_ok:
-                    lf.write(f"\n[todoist-board pickup failed] {pickup_result.get('out', '')}\n")
+                    lf.write(f"\n[todoist-board pickup failed] {redact(str(pickup_result.get('out', '')))}\n")
                 if not board_finish_ok:
-                    lf.write(f"\n[todoist-board finish failed] {finish_out}\n")
+                    lf.write(f"\n[todoist-board finish failed] {redact(finish_out)}\n")
 
     with locked():
         cur = load_state(rid)
         cur["exit_code"] = rc
         cur["finished_at"] = utc_now()
         cur["codex_session_id"] = session_id or cur.get("codex_session_id", "")
-        cur["result_preview"] = preview
-        cur["state"] = "done" if (rc == 0 and preview) else ("done" if rc == 0 else "failed")
+        cur["result_preview"] = redact(preview)
+        if cur.get("state") != "cancelled":
+            cur["state"] = final_state
+        if timed_out.is_set():
+            cur["reason"] = f"time limit of {timeout_min} minutes reached"
         if st.get("task"):
             cur["board_pickup_ok"] = board_pickup_ok
             cur["board_finish_ok"] = board_finish_ok
         save_state(cur)
 
     spawn_pump_if_needed()
-    return 0 if rc == 0 else 1
+    return 0 if final_state == "done" else 1
 
 
 def read_text_arg(raw: str) -> str:
@@ -372,27 +737,42 @@ def read_text_arg(raw: str) -> str:
     return raw
 
 
+def check_where_allowed(where_arg: str | None) -> str:
+    target = os.path.abspath(os.path.expanduser(where_arg)) if where_arg else os.path.expanduser("~/dev")
+    if is_hidden(target) and os.environ.get("DOOR_ALLOW_HIDDEN") != "1":
+        raise ValueError(f"{target} is under ~/wrk (private work folder); gpt-door workers do not work there.")
+    return target
+
+
 def cmd_ask(args: argparse.Namespace) -> int:
     ensure_dirs()
     text = read_text_arg(args.text).strip()
     if not text:
         print("error: empty request text", file=sys.stderr)
         return 2
-    rid = dt.datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
+    try:
+        where_dir = check_where_allowed(args.where)
+        clean_add_dirs = [check_where_allowed(d) for d in (args.add_dir or [])]
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    rid = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
     with open(os.path.join(REQ_DIR, f"{rid}.txt"), "w", encoding="utf-8") as f:
         f.write(text + "\n")
     st = {
         "id": rid,
         "mode": "exec",
+        "kind": args.kind,
         "from": args.sender,
-        "where": os.path.abspath(args.where) if args.where else "~/dev",
+        "where": where_dir,
         "model": args.model,
         "effort": args.effort,
         "sandbox": args.sandbox,
-        "add_dirs": args.add_dir or [],
+        "timeout_min": args.timeout or default_timeout_min(),
+        "add_dirs": clean_add_dirs,
         "state": "queued",
         "asked_at": utc_now(),
-        "request_preview": " ".join(text.splitlines())[:180],
+        "request_preview": redact(" ".join(text.splitlines())[:180]),
         "codex_session_id": "",
         "result_preview": "",
     }
@@ -406,7 +786,7 @@ def cmd_ask(args: argparse.Namespace) -> int:
     if args.wait and args.wait > 0:
         return cmd_wait_inner(rid, args.wait)
     cur = load_state(rid)
-    out = {"id": rid, "state": cur["state"], "model": args.model, "where": st["where"]}
+    out = {"id": rid, "state": cur["state"], "kind": args.kind, "model": args.model, "where": st["where"]}
     if cur.get("task"):
         out["task"] = cur["task"]
     print(json.dumps(out))
@@ -419,7 +799,12 @@ def cmd_send(args: argparse.Namespace) -> int:
     if not text:
         print("error: empty message text", file=sys.stderr)
         return 2
-    rid = dt.datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
+    try:
+        where_dir = check_where_allowed(args.where)
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    rid = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
     with open(os.path.join(REQ_DIR, f"{rid}.txt"), "w", encoding="utf-8") as f:
         f.write(text + "\n")
     st = {
@@ -427,13 +812,14 @@ def cmd_send(args: argparse.Namespace) -> int:
         "mode": "resume",
         "thread": args.thread,
         "from": args.sender,
-        "where": os.path.abspath(args.where) if args.where else "~/dev",
+        "where": where_dir,
         "model": args.model,
         "effort": args.effort,
         "sandbox": args.sandbox,
+        "timeout_min": args.timeout or default_timeout_min(),
         "state": "queued",
         "asked_at": utc_now(),
-        "request_preview": " ".join(text.splitlines())[:180],
+        "request_preview": redact(" ".join(text.splitlines())[:180]),
         "codex_session_id": args.thread,
         "result_preview": "",
     }
@@ -446,14 +832,34 @@ def cmd_send(args: argparse.Namespace) -> int:
     return 0
 
 
+def read_scrubbed_result(rid: str) -> str:
+    res_path = os.path.join(RES_DIR, f"{rid}.md")
+    if not os.path.isfile(res_path):
+        return ""
+    with open(res_path, encoding="utf-8", errors="replace") as f:
+        raw = f.read()
+    cleaned = redact(raw)
+    if cleaned != raw:
+        with open(res_path, "w", encoding="utf-8") as wf:
+            wf.write(cleaned)
+    return cleaned
+
+
 def cmd_wait_inner(rid: str, timeout_sec: int) -> int:
+    rid = os.path.basename(rid)
     deadline = time.time() + timeout_sec
     while time.time() < deadline:
         spawn_pump_if_needed()
-        st = load_state(rid)
-        if st["state"] in ("done", "failed", "cancelled"):
-            res_path = os.path.join(RES_DIR, f"{rid}.md")
-            body = open(res_path, encoding="utf-8").read() if os.path.isfile(res_path) else ""
+        try:
+            st = load_state(rid)
+        except OSError:
+            print(json.dumps({"id": rid, "found": False, "error": f"No request with id {rid}"}))
+            return 1
+        if st_is_hidden(st):
+            print(json.dumps({"id": rid, "hidden": True, "error": f"Request {rid} is under ~/wrk and is not shown."}))
+            return 3
+        if st["state"] in TERMINAL_STATES:
+            body = read_scrubbed_result(rid)
             print(json.dumps({
                 "id": rid,
                 "state": st["state"],
@@ -461,78 +867,166 @@ def cmd_wait_inner(rid: str, timeout_sec: int) -> int:
                 "exit_code": st.get("exit_code"),
                 "result": body,
             }, indent=2))
-            return 0 if st["state"] == "done" else 3
-        time.sleep(2.0)
+            return exit_code_for_state(st["state"])
+        time.sleep(1.0)
     st = load_state(rid)
     print(json.dumps({"id": rid, "state": st["state"], "codex_session_id": st.get("codex_session_id", "")}))
     return 124
 
 
+def cmd_result(args: argparse.Namespace) -> int:
+    spawn_pump_if_needed()
+    with locked():
+        reconcile_states()
+    rid = os.path.basename(args.id)
+    try:
+        st = load_state(rid)
+    except OSError:
+        msg = f"No request with id {rid}."
+        if args.json:
+            print(json.dumps({"id": rid, "found": False, "error": msg}, indent=2))
+        else:
+            print(f"gpt-door: {msg}", file=sys.stderr)
+        return 1
+    if st_is_hidden(st):
+        msg = f"Request {rid} is under ~/wrk and is not shown."
+        if args.json:
+            print(json.dumps({"id": rid, "hidden": True, "error": msg}, indent=2))
+        else:
+            print(f"gpt-door: {msg}")
+        return 3
+    if st["state"] not in TERMINAL_STATES:
+        msg = f"No result yet; request {rid} is {st['state']}."
+        if args.json:
+            print(json.dumps({"id": rid, "state": st["state"], "result": None, "message": msg}, indent=2))
+        else:
+            print(f"gpt-door: {msg}")
+        return 1
+    body = read_scrubbed_result(rid)
+    if args.json:
+        print(json.dumps({
+            "id": rid,
+            "state": st["state"],
+            "codex_session_id": st.get("codex_session_id", ""),
+            "exit_code": st.get("exit_code"),
+            "result": body,
+        }, indent=2))
+    else:
+        print(body)
+    return exit_code_for_state(st["state"])
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     spawn_pump_if_needed()
-    states = reconcile_states()
+    with locked():
+        raw_states = reconcile_states()
+    hidden_count = sum(1 for s in raw_states if st_is_hidden(s))
+    states = [s for s in raw_states if not st_is_hidden(s)]
     if not args.all:
         states = states[-20:]
+    for s in states:
+        s["request_preview"] = redact(s.get("request_preview", ""))
+        s["result_preview"] = redact(s.get("result_preview", ""))
+        if s.get("reason"):
+            s["reason"] = redact(s["reason"])
     if args.json:
         print(json.dumps(states, indent=2))
         return 0
     if not states:
-        print("No gpt-door requests recorded yet.")
+        extra = f" ({hidden_count} hidden under ~/wrk)" if hidden_count else ""
+        print(f"No gpt-door requests recorded yet.{extra}")
         return 0
     for s in states:
         sid = (s.get("codex_session_id") or "-")[:18]
-        print(f"{s['id']}  {s['state']:<9}  {s.get('model',''):<12}  thread={sid:<18}  {s.get('request_preview','')[:72]}")
+        print(f"{s['id']}  {s['state']:<11}  {s.get('model',''):<14}  thread={sid:<18}  {s.get('request_preview','')[:72]}")
         if s.get("result_preview"):
             print(f"    -> {s['result_preview'][:110]}")
+    if hidden_count:
+        print(f"Not shown: {hidden_count} requests under ~/wrk")
     return 0
 
 
 def cmd_cancel(args: argparse.Namespace) -> int:
+    rid = os.path.basename(args.id)
     with locked():
-        st = load_state(args.id)
+        try:
+            st = load_state(rid)
+        except OSError:
+            print(json.dumps({"id": rid, "found": False, "error": f"No request with id {rid}"}))
+            return 1
+        st["cancelled"] = True
         for k in ("codex_pid", "runner_pid"):
             p = st.get(k)
             if pid_alive(p):
+                with contextlib.suppress(Exception):
+                    os.killpg(p, signal.SIGTERM)
                 with contextlib.suppress(Exception):
                     os.kill(p, signal.SIGTERM)
         st["state"] = "cancelled"
         st["finished_at"] = utc_now()
         save_state(st)
     spawn_pump_if_needed()
-    print(json.dumps({"id": args.id, "state": "cancelled"}))
+    print(json.dumps({"id": rid, "state": "cancelled"}))
     return 0
 
 
+def cmd_reconcile(_args: argparse.Namespace) -> int:
+    with locked():
+        reconcile_states()
+    started = spawn_pump_if_needed()
+    states = [s for s in all_states() if not st_is_hidden(s)]
+    working = sum(1 for s in states if s.get("state") in ("working", "starting"))
+    queued = sum(1 for s in states if s.get("state") == "queued")
+    print(json.dumps({"started": started, "working": working, "queued": queued}))
+    return 0
+
+
+def _add_send_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--thread", required=True, help="Codex/ChatGPT.app session UUID")
+    parser.add_argument("--from", dest="sender", default="agy")
+    parser.add_argument("--where", default=os.path.expanduser(os.environ.get("FLEET_WORKSPACE", "~/dev")))
+    parser.add_argument("--model", default=DEFAULT_MODEL)
+    parser.add_argument("--effort", default="xhigh", choices=["low", "medium", "high", "xhigh", "ultra"])
+    parser.add_argument("--sandbox", default="workspace-write", choices=["read-only", "workspace-write"])
+    parser.add_argument("--timeout", type=int, default=0, help="Minutes before worker is stopped (default: config)")
+    parser.add_argument("--wait", type=int, default=0)
+    parser.add_argument("text")
+
+
 def main() -> int:
+    if len(sys.argv) == 3 and sys.argv[1] == "_run":
+        return cmd_run_worker(sys.argv[2])
     ap = argparse.ArgumentParser(prog="gpt-door", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_ask = sub.add_parser("ask", help="Launch a new GPT/Codex worker thread (also appears in ChatGPT.app)")
     p_ask.add_argument("--from", dest="sender", default="agy")
+    p_ask.add_argument("--kind", default="other", choices=["question", "change", "build", "other"])
     p_ask.add_argument("--where", default=os.path.expanduser(os.environ.get("FLEET_WORKSPACE", "~/dev")))
     p_ask.add_argument("--model", default=DEFAULT_MODEL)
     p_ask.add_argument("--effort", default="xhigh", choices=["low", "medium", "high", "xhigh", "ultra"])
     p_ask.add_argument("--sandbox", default="workspace-write", choices=["read-only", "workspace-write"])
     p_ask.add_argument("--add-dir", action="append")
+    p_ask.add_argument("--timeout", type=int, default=0, help="Minutes before worker is stopped (default: config)")
     p_ask.add_argument("--task", help="Existing Todoist task ID to claim on start and update on finish")
     p_ask.add_argument("--board", help="Board key from config.json (default: active board)")
     p_ask.add_argument("--wait", type=int, default=0)
     p_ask.add_argument("text")
 
     p_send = sub.add_parser("send", help="Send a follow-up prompt into an existing ChatGPT.app/Codex session UUID")
-    p_send.add_argument("--thread", required=True, help="Codex/ChatGPT.app session UUID")
-    p_send.add_argument("--from", dest="sender", default="agy")
-    p_send.add_argument("--where", default=os.path.expanduser(os.environ.get("FLEET_WORKSPACE", "~/dev")))
-    p_send.add_argument("--model", default=DEFAULT_MODEL)
-    p_send.add_argument("--effort", default="xhigh", choices=["low", "medium", "high", "xhigh", "ultra"])
-    p_send.add_argument("--sandbox", default="workspace-write", choices=["read-only", "workspace-write"])
-    p_send.add_argument("--wait", type=int, default=0)
-    p_send.add_argument("text")
+    _add_send_args(p_send)
+
+    p_res = sub.add_parser("resume", help="Alias for `send`: resume an existing ChatGPT.app/Codex session UUID")
+    _add_send_args(p_res)
 
     p_st = sub.add_parser("status", help="Show queued, running, and completed GPT/Codex door workers")
     p_st.add_argument("--json", action="store_true")
     p_st.add_argument("--all", action="store_true")
+
+    p_result = sub.add_parser("result", help="Print the scrubbed result of a finished GPT/Codex door request")
+    p_result.add_argument("id")
+    p_result.add_argument("--json", action="store_true")
 
     p_wait = sub.add_parser("wait", help="Wait for a GPT/Codex worker to finish")
     p_wait.add_argument("id")
@@ -541,22 +1035,23 @@ def main() -> int:
     p_can = sub.add_parser("cancel", help="Cancel a queued or running worker")
     p_can.add_argument("id")
 
-    p_run = sub.add_parser("_run")
-    p_run.add_argument("id")
+    p_rec = sub.add_parser("reconcile", help="Reconcile stale workers and start queued requests")
 
     a = ap.parse_args()
     if a.cmd == "ask":
         return cmd_ask(a)
-    if a.cmd == "send":
+    if a.cmd in ("send", "resume"):
         return cmd_send(a)
     if a.cmd == "status":
         return cmd_status(a)
+    if a.cmd == "result":
+        return cmd_result(a)
     if a.cmd == "wait":
         return cmd_wait_inner(a.id, a.timeout)
     if a.cmd == "cancel":
         return cmd_cancel(a)
-    if a.cmd == "_run":
-        return cmd_run_worker(a.id)
+    if a.cmd == "reconcile":
+        return cmd_reconcile(a)
     return 2
 
 
